@@ -1,0 +1,989 @@
+//! HoneyNote v2 SQLite スキーマ・PRAGMA・監査トリガーの Layer 2 統合テスト。
+//!
+//! 検証対象:
+//! - T-01: `journal_mode=WAL`, `synchronous=FULL`, `foreign_keys=ON`, `busy_timeout=5000`,
+//!         全テーブル `STRICT` 型検証（`3091` / `20`）、FK 制約、都道府県テーブル制約、
+//!         `CASCADE`/`SET NULL` および UTC `CURRENT_TIMESTAMP` の全面排除、空観察禁止。
+//! - T-02: 全 18 業務テーブルの `PRAGMA table_info` ⇔ 監査トリガー（`AFTER INSERT / UPDATE / DELETE`）
+//!         自動構造照合、意図的 1 カラム追加による乖離検知の自己検証、未分類テーブル検知、
+//!         単一 PK／複合 PK の実変更捕捉、`replay_mode = 1` 抑制。
+
+mod common;
+
+use common::TestDb;
+use serde_json::{Map, Value};
+use sqlx::sqlite::SqliteRow;
+use sqlx::{Row, SqlitePool};
+use std::collections::{BTreeSet, HashMap};
+use v2_core::error::{CoreError, DbConstraintKind, SqliteErrorCode};
+use v2_core::persistence::{inspect_pragmas, SqlitePragmaSnapshot};
+
+/// INSERT / UPDATE / DELETE 監査トリガーの設置が必須となる 18 業務・永続化テーブル。
+const AUDITED_TABLES: &[&str] = &[
+    "users",
+    "beekeepers",
+    "flowers",
+    "flower_aliases",
+    "flower_colors",
+    "flower_origin_regions",
+    "flower_bloom_months",
+    "honey_products",
+    "honey_product_flowers",
+    "honey_product_variants",
+    "honey_bottles",
+    "honey_bottle_product_snapshots",
+    "honey_bottle_flowers",
+    "honey_observations",
+    "honey_bottle_memos",
+    "user_bottle_sequences",
+    "db_transactions",
+    "idempotency_keys",
+];
+
+/// 監査トリガーの対象外として明示分類されている 4 テーブル。
+const EXCLUDED_TABLES: &[&str] = &[
+    "prefectures",
+    "tx_runtime_context",
+    "tx_change_buffer",
+    "applied_recovery_transactions",
+];
+
+// =============================================================================
+// T-01: SQLite PRAGMA・STRICT・外部キー・都道府県テーブル・禁止構文の検証
+// =============================================================================
+
+#[tokio::test]
+async fn verify_sqlite_pragmas_wal_full_fk_and_busy_timeout() {
+    let db: TestDb = TestDb::new().await;
+    let pragmas: SqlitePragmaSnapshot = inspect_pragmas(&db.pool).await.expect("inspect pragmas");
+
+    assert_eq!(pragmas.journal_mode, "wal");
+    assert_eq!(pragmas.synchronous, 2, "synchronous must be FULL (2)");
+    assert!(pragmas.foreign_keys, "foreign_keys must be ON");
+    assert_eq!(pragmas.busy_timeout_ms, 5_000);
+}
+
+#[tokio::test]
+async fn verify_all_tables_are_strict_and_reject_type_mismatch() {
+    let db: TestDb = TestDb::new().await;
+
+    // 1. sqlite_master 上のすべての v2 テーブル DDL に STRICT が含まれることを確認する。
+    let rows: Vec<SqliteRow> = sqlx::query(
+        "SELECT name, sql FROM sqlite_master \
+         WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name != '_sqlx_migrations' \
+         ORDER BY name",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .expect("list tables");
+
+    assert_eq!(rows.len(), AUDITED_TABLES.len() + EXCLUDED_TABLES.len());
+    for row in rows {
+        let name: String = row.get("name");
+        let sql: String = row.get("sql");
+        assert!(
+            sql.to_ascii_uppercase().contains("STRICT"),
+            "table '{name}' must be defined as STRICT"
+        );
+    }
+
+    // 2. 非 PK の INTEGER カラムへ TEXT を挿入した場合、SQLite STRICT 制約違反
+    //    （SQLITE_CONSTRAINT_DATATYPE: extended=3091, primary=19）になることを確認する。
+    let ts: &str = "2026-12-11T12:00:00.000+09:00";
+    let user_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (username, email_hash, password_hash, created_at, updated_at) \
+         VALUES ('strict_user', 'strict_e', 'strict_p', ?, ?) RETURNING id",
+    )
+    .bind(ts)
+    .bind(ts)
+    .fetch_one(&db.pool)
+    .await
+    .expect("insert user");
+
+    let strict_err: sqlx::Error = sqlx::query(
+        "INSERT INTO beekeepers (owner_user_id, name_jp, founding_year, created_at, updated_at) \
+         VALUES (?, 'Strict Apiary', 'not-an-integer', ?, ?)",
+    )
+    .bind(user_id)
+    .bind(ts)
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .expect_err("STRICT table must reject TEXT in non-PK INTEGER column");
+
+    let strict_core_err: CoreError = CoreError::from_sqlx(strict_err);
+    match strict_core_err {
+        CoreError::DbConstraint(c) => {
+            assert_eq!(c.kind, DbConstraintKind::DatatypeMismatch);
+            let code: SqliteErrorCode = c.sqlite_code.expect("SQLite code must be preserved");
+            assert_eq!(code.extended_code, 3091);
+            assert_eq!(code.primary_code, 19);
+        }
+        other => panic!("expected DbConstraint(DatatypeMismatch / 3091), got {other:?}"),
+    }
+
+    // 3. INTEGER PRIMARY KEY への TEXT 挿入（SQLITE_MISMATCH = 20）も
+    //    DbOperationError ではなく DbConstraintError(DatatypeMismatch) へ分類されることを確認する。
+    let pk_err: sqlx::Error = sqlx::query(
+        "INSERT INTO users (id, username, email_hash, password_hash, created_at, updated_at) \
+         VALUES ('not-an-integer', 'alice', 'hash1', 'pw1', ?, ?)",
+    )
+    .bind(ts)
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .expect_err("INTEGER PRIMARY KEY must reject non-integer value");
+
+    let pk_core_err: CoreError = CoreError::from_sqlx(pk_err);
+    match pk_core_err {
+        CoreError::DbConstraint(c) => {
+            assert_eq!(c.kind, DbConstraintKind::DatatypeMismatch);
+            let code: SqliteErrorCode = c.sqlite_code.expect("SQLite code must be preserved");
+            assert_eq!(code.primary_code, 20);
+        }
+        other => panic!("expected DbConstraint(DatatypeMismatch / 20), got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn verify_foreign_key_enforcement_rejects_missing_parent() {
+    let db: TestDb = TestDb::new().await;
+
+    let err: sqlx::Error = sqlx::query(
+        "INSERT INTO beekeepers (owner_user_id, name_jp, created_at, updated_at) \
+         VALUES (999999, 'Unknown Owner Apiary', '2026-12-11T12:00:00.000+09:00', '2026-12-11T12:00:00.000+09:00')",
+    )
+    .execute(&db.pool)
+    .await
+    .expect_err("missing owner_user_id must fail foreign key check");
+
+    let core_err: CoreError = CoreError::from_sqlx(err);
+    match core_err {
+        CoreError::DbConstraint(c) => {
+            assert_eq!(c.kind, DbConstraintKind::ForeignKey);
+            let code: SqliteErrorCode = c.sqlite_code.expect("SQLite code must be preserved");
+            assert!(code.is_constraint());
+        }
+        other => panic!("expected DbConstraint(ForeignKey), got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn verify_prefectures_table_constraints_and_audit_exclusion() {
+    let db: TestDb = TestDb::new().await;
+
+    // マイグレーション直後は 0 件（都道府県データは専用バッチで投入する設計）。
+    let initial_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM prefectures")
+        .fetch_one(&db.pool)
+        .await
+        .expect("count prefectures");
+    assert_eq!(initial_count, 0);
+
+    // id = 0 は CHECK (id >= 1) により拒否される。
+    let zero_err: sqlx::Error = sqlx::query(
+        "INSERT INTO prefectures (id, name_jp, name_en) VALUES (0, '無効', 'invalid')",
+    )
+    .execute(&db.pool)
+    .await
+    .expect_err("prefectures.id = 0 must violate CHECK (id >= 1)");
+    match CoreError::from_sqlx(zero_err) {
+        CoreError::DbConstraint(c) => assert_eq!(c.kind, DbConstraintKind::Check),
+        other => panic!("expected DbConstraint(Check), got {other:?}"),
+    }
+
+    // 上限 47 に縛られず id >= 1 の正整数（例: 1 や 48）を投入でき、監査バッファも汚れない。
+    sqlx::query(
+        "INSERT INTO prefectures (id, name_jp, name_en) VALUES (1, '北海道', 'hokkaido'), (48, '将来拡張', 'future')",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("insert prefectures");
+
+    let buffer_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tx_change_buffer")
+        .fetch_one(&db.pool)
+        .await
+        .expect("count tx_change_buffer");
+    assert_eq!(
+        buffer_count, 0,
+        "prefectures is excluded from audit triggers and must not write to tx_change_buffer"
+    );
+}
+
+#[tokio::test]
+async fn verify_no_foreign_key_uses_cascade_or_set_null() {
+    let db: TestDb = TestDb::new().await;
+
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master \
+         WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name != '_sqlx_migrations'",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .expect("list tables");
+
+    for table in tables {
+        let query: String = format!("PRAGMA foreign_key_list(\"{table}\")");
+        let fks: Vec<SqliteRow> = sqlx::query(&query)
+            .fetch_all(&db.pool)
+            .await
+            .expect("foreign_key_list");
+
+        for fk in fks {
+            let on_update: String = fk.get("on_update");
+            let on_delete: String = fk.get("on_delete");
+            assert_eq!(
+                on_update.to_ascii_uppercase(),
+                "NO ACTION",
+                "table '{table}' must not use ON UPDATE {on_update}"
+            );
+            assert_eq!(
+                on_delete.to_ascii_uppercase(),
+                "NO ACTION",
+                "table '{table}' must not use ON DELETE {on_delete}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn verify_no_utc_current_timestamp_triggers_or_defaults_exist() {
+    let db: TestDb = TestDb::new().await;
+
+    let objects: Vec<SqliteRow> = sqlx::query(
+        "SELECT type, name, sql FROM sqlite_master \
+         WHERE name NOT LIKE 'sqlite_%' AND name != '_sqlx_migrations' AND sql IS NOT NULL",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .expect("list schema objects");
+
+    for obj in objects {
+        let obj_type: String = obj.get("type");
+        let name: String = obj.get("name");
+        let sql: String = obj.get("sql");
+        assert!(
+            !sql.to_ascii_uppercase().contains("CURRENT_TIMESTAMP"),
+            "{obj_type} '{name}' must not use UTC CURRENT_TIMESTAMP"
+        );
+    }
+}
+
+#[tokio::test]
+async fn verify_empty_honey_observation_is_rejected_by_check_constraint() {
+    let db: TestDb = TestDb::new().await;
+    let ts: &str = "2026-12-11T12:00:00.000+09:00";
+
+    let user_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (username, email_hash, password_hash, created_at, updated_at) \
+         VALUES ('obs_user', 'obs_email_hash', 'obs_pw_hash', ?, ?) RETURNING id",
+    )
+    .bind(ts)
+    .bind(ts)
+    .fetch_one(&db.pool)
+    .await
+    .expect("insert user");
+
+    let product_id: i64 = sqlx::query_scalar(
+        "INSERT INTO honey_products (owner_user_id, name_jp, created_at, updated_at) \
+         VALUES (?, 'アカシア蜂蜜', ?, ?) RETURNING id",
+    )
+    .bind(user_id)
+    .bind(ts)
+    .bind(ts)
+    .fetch_one(&db.pool)
+    .await
+    .expect("insert product");
+
+    let variant_id: i64 = sqlx::query_scalar(
+        "INSERT INTO honey_product_variants (owner_user_id, product_id, created_at, updated_at) \
+         VALUES (?, ?, ?, ?) RETURNING id",
+    )
+    .bind(user_id)
+    .bind(product_id)
+    .bind(ts)
+    .bind(ts)
+    .fetch_one(&db.pool)
+    .await
+    .expect("insert variant");
+
+    let bottle_id: i64 = sqlx::query_scalar(
+        "INSERT INTO honey_bottles (owner_user_id, product_id, variant_id, serial_number, created_at, updated_at) \
+         VALUES (?, ?, ?, 1, ?, ?) RETURNING id",
+    )
+    .bind(user_id)
+    .bind(product_id)
+    .bind(variant_id)
+    .bind(ts)
+    .bind(ts)
+    .fetch_one(&db.pool)
+    .await
+    .expect("insert bottle");
+
+    // 観察属性と memo がすべて NULL の空観察は CHECK 制約で拒否される。
+    let err: sqlx::Error = sqlx::query(
+        "INSERT INTO honey_observations (honey_bottle_id, owner_user_id, observed_at, created_at) \
+         VALUES (?, ?, ?, ?)",
+    )
+    .bind(bottle_id)
+    .bind(user_id)
+    .bind(ts)
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .expect_err("empty observation must fail CHECK constraint");
+
+    match CoreError::from_sqlx(err) {
+        CoreError::DbConstraint(c) => assert_eq!(c.kind, DbConstraintKind::Check),
+        other => panic!("expected DbConstraint(Check), got {other:?}"),
+    }
+
+    // メモのみの観察は許容される。
+    sqlx::query(
+        "INSERT INTO honey_observations (honey_bottle_id, owner_user_id, observed_at, memo, created_at) \
+         VALUES (?, ?, ?, 'Light floral notes', ?)",
+    )
+    .bind(bottle_id)
+    .bind(user_id)
+    .bind(ts)
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .expect("memo-only observation must succeed");
+}
+
+// =============================================================================
+// T-02: PRAGMA table_info ⇔ 監査トリガー自動構造照合および乖離検知の自己検証
+// =============================================================================
+
+#[tokio::test]
+async fn verify_all_audited_tables_match_pragma_table_info_and_triggers() {
+    let db: TestDb = TestDb::new().await;
+    let result: Result<(), Vec<String>> = verify_audit_triggers_match_schema(&db.pool).await;
+    if let Err(errors) = result {
+        panic!(
+            "schema <-> audit trigger drift detected:\n{}",
+            errors.join("\n")
+        );
+    }
+}
+
+#[tokio::test]
+async fn detect_single_column_drift_between_schema_and_audit_triggers() {
+    let db: TestDb = TestDb::new().await;
+
+    // 監査トリガーを更新せず意図的に 1 カラム追加し、照合関数が確実に落ちることを検証する。
+    sqlx::query("ALTER TABLE honey_bottles ADD COLUMN untracked_drift_col TEXT NULL")
+        .execute(&db.pool)
+        .await
+        .expect("alter table to inject drift");
+
+    let errors: Vec<String> = verify_audit_triggers_match_schema(&db.pool)
+        .await
+        .expect_err("1-column drift MUST fail trigger verification");
+
+    let joined: String = errors.join("\n");
+    assert!(
+        joined.contains("honey_bottles"),
+        "error must identify table 'honey_bottles': {joined}"
+    );
+    assert!(
+        joined.contains("untracked_drift_col"),
+        "error must identify drifted column 'untracked_drift_col': {joined}"
+    );
+    assert!(
+        joined.contains("audit_honey_bottles_insert")
+            && joined.contains("audit_honey_bottles_update")
+            && joined.contains("audit_honey_bottles_delete"),
+        "error must flag insert, update, and delete triggers: {joined}"
+    );
+}
+
+#[tokio::test]
+async fn detect_unclassified_new_table_in_schema_audit_check() {
+    let db: TestDb = TestDb::new().await;
+
+    sqlx::query("CREATE TABLE rogue_untracked_table (id INTEGER PRIMARY KEY) STRICT")
+        .execute(&db.pool)
+        .await
+        .expect("create untracked table");
+
+    let errors: Vec<String> = verify_audit_triggers_match_schema(&db.pool)
+        .await
+        .expect_err("unclassified table MUST fail schema audit check");
+
+    let joined: String = errors.join("\n");
+    assert!(
+        joined.contains("rogue_untracked_table"),
+        "error must flag unclassified table: {joined}"
+    );
+}
+
+// =============================================================================
+// 監査トリガーの動的捕捉・replay_mode 抑制テスト
+// =============================================================================
+
+#[tokio::test]
+async fn audit_triggers_capture_insert_update_delete_for_single_pk_table() {
+    let db: TestDb = TestDb::new().await;
+    let t0: &str = "2026-12-11T12:00:00.000+09:00";
+    let t1: &str = "2026-12-11T12:05:00.000+09:00";
+
+    let user_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (username, email_hash, password_hash, display_name, created_at, updated_at) \
+         VALUES ('alice', 'e_hash', 'p_hash', NULL, ?, ?) RETURNING id",
+    )
+    .bind(t0)
+    .bind(t0)
+    .fetch_one(&db.pool)
+    .await
+    .expect("insert user");
+
+    sqlx::query("UPDATE users SET display_name = 'Alice', updated_at = ? WHERE id = ?")
+        .bind(t1)
+        .bind(user_id)
+        .execute(&db.pool)
+        .await
+        .expect("update user");
+
+    sqlx::query("DELETE FROM users WHERE id = ?")
+        .bind(user_id)
+        .execute(&db.pool)
+        .await
+        .expect("delete user");
+
+    let rows: Vec<SqliteRow> = sqlx::query(
+        "SELECT seq, table_name, op, record_key_json, before_json, after_json \
+         FROM tx_change_buffer ORDER BY seq ASC",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .expect("read tx_change_buffer");
+
+    assert_eq!(rows.len(), 3);
+
+    let expected_columns: BTreeSet<String> = fetch_table_columns(&db.pool, "users").await;
+
+    // 1. INSERT
+    let ins_table: String = rows[0].get("table_name");
+    let ins_op: String = rows[0].get("op");
+    let ins_key_raw: String = rows[0].get("record_key_json");
+    let ins_before_raw: Option<String> = rows[0].get("before_json");
+    let ins_after_raw: String = rows[0]
+        .get::<Option<String>, _>("after_json")
+        .expect("INSERT after_json must exist");
+    assert_eq!(ins_table, "users");
+    assert_eq!(ins_op, "INSERT");
+    let ins_key: Value = serde_json::from_str(&ins_key_raw).expect("parse insert key");
+    assert_eq!(ins_key, serde_json::json!({ "id": user_id }));
+    assert!(ins_before_raw.is_none());
+    let ins_after: Value = serde_json::from_str(&ins_after_raw).expect("parse insert after");
+    assert_json_object_keys_equal(&ins_after, &expected_columns);
+    assert_eq!(ins_after["display_name"], Value::Null);
+    assert_eq!(ins_after["terminated_at"], Value::Null);
+    assert_eq!(ins_after["id"], serde_json::json!(user_id));
+
+    // 2. UPDATE
+    let upd_op: String = rows[1].get("op");
+    let upd_before_raw: String = rows[1]
+        .get::<Option<String>, _>("before_json")
+        .expect("UPDATE before_json must exist");
+    let upd_after_raw: String = rows[1]
+        .get::<Option<String>, _>("after_json")
+        .expect("UPDATE after_json must exist");
+    assert_eq!(upd_op, "UPDATE");
+    let upd_before: Value = serde_json::from_str(&upd_before_raw).expect("parse update before");
+    let upd_after: Value = serde_json::from_str(&upd_after_raw).expect("parse update after");
+    assert_json_object_keys_equal(&upd_before, &expected_columns);
+    assert_json_object_keys_equal(&upd_after, &expected_columns);
+    assert_eq!(upd_before["display_name"], Value::Null);
+    assert_eq!(upd_after["display_name"], serde_json::json!("Alice"));
+    assert_eq!(upd_after["updated_at"], serde_json::json!(t1));
+
+    // 3. DELETE
+    let del_op: String = rows[2].get("op");
+    let del_before_raw: String = rows[2]
+        .get::<Option<String>, _>("before_json")
+        .expect("DELETE before_json must exist");
+    let del_after_raw: Option<String> = rows[2].get("after_json");
+    assert_eq!(del_op, "DELETE");
+    let del_before: Value = serde_json::from_str(&del_before_raw).expect("parse delete before");
+    assert_json_object_keys_equal(&del_before, &expected_columns);
+    assert_eq!(del_before["display_name"], serde_json::json!("Alice"));
+    assert!(del_after_raw.is_none());
+}
+
+#[tokio::test]
+async fn audit_triggers_capture_composite_primary_key_table() {
+    let db: TestDb = TestDb::new().await;
+    let ts: &str = "2026-12-11T12:00:00.000+09:00";
+
+    let user_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (username, email_hash, password_hash, created_at, updated_at) \
+         VALUES ('comp_user', 'comp_e', 'comp_p', ?, ?) RETURNING id",
+    )
+    .bind(ts)
+    .bind(ts)
+    .fetch_one(&db.pool)
+    .await
+    .expect("insert user");
+
+    let flower_id: i64 = sqlx::query_scalar(
+        "INSERT INTO flowers (owner_user_id, name_jp, created_at, updated_at) \
+         VALUES (?, 'アカシア', ?, ?) RETURNING id",
+    )
+    .bind(user_id)
+    .bind(ts)
+    .bind(ts)
+    .fetch_one(&db.pool)
+    .await
+    .expect("insert flower");
+
+    let product_id: i64 = sqlx::query_scalar(
+        "INSERT INTO honey_products (owner_user_id, name_jp, created_at, updated_at) \
+         VALUES (?, 'アカシア百花', ?, ?) RETURNING id",
+    )
+    .bind(user_id)
+    .bind(ts)
+    .bind(ts)
+    .fetch_one(&db.pool)
+    .await
+    .expect("insert product");
+
+    let variant_id: i64 = sqlx::query_scalar(
+        "INSERT INTO honey_product_variants (owner_user_id, product_id, created_at, updated_at) \
+         VALUES (?, ?, ?, ?) RETURNING id",
+    )
+    .bind(user_id)
+    .bind(product_id)
+    .bind(ts)
+    .bind(ts)
+    .fetch_one(&db.pool)
+    .await
+    .expect("insert variant");
+
+    let bottle_id: i64 = sqlx::query_scalar(
+        "INSERT INTO honey_bottles (owner_user_id, product_id, variant_id, serial_number, created_at, updated_at) \
+         VALUES (?, ?, ?, 1, ?, ?) RETURNING id",
+    )
+    .bind(user_id)
+    .bind(product_id)
+    .bind(variant_id)
+    .bind(ts)
+    .bind(ts)
+    .fetch_one(&db.pool)
+    .await
+    .expect("insert bottle");
+
+    // セットアップ分のバッファを消去し、honey_bottle_flowers の変更のみを検証する。
+    sqlx::query("DELETE FROM tx_change_buffer")
+        .execute(&db.pool)
+        .await
+        .expect("clear buffer");
+
+    sqlx::query("INSERT INTO honey_bottle_flowers (honey_bottle_id, flower_id) VALUES (?, ?)")
+        .bind(bottle_id)
+        .bind(flower_id)
+        .execute(&db.pool)
+        .await
+        .expect("insert honey_bottle_flowers");
+
+    sqlx::query("DELETE FROM honey_bottle_flowers WHERE honey_bottle_id = ? AND flower_id = ?")
+        .bind(bottle_id)
+        .bind(flower_id)
+        .execute(&db.pool)
+        .await
+        .expect("delete honey_bottle_flowers");
+
+    let rows: Vec<SqliteRow> = sqlx::query(
+        "SELECT table_name, op, record_key_json, before_json, after_json \
+         FROM tx_change_buffer ORDER BY seq ASC",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .expect("read buffer");
+
+    assert_eq!(rows.len(), 2);
+
+    let ins_table: String = rows[0].get("table_name");
+    let ins_op: String = rows[0].get("op");
+    let ins_key_raw: String = rows[0].get("record_key_json");
+    let ins_after_raw: String = rows[0]
+        .get::<Option<String>, _>("after_json")
+        .expect("INSERT after_json must exist");
+    assert_eq!(ins_table, "honey_bottle_flowers");
+    assert_eq!(ins_op, "INSERT");
+    let key: Value = serde_json::from_str(&ins_key_raw).expect("parse composite key");
+    assert_eq!(
+        key,
+        serde_json::json!({ "honey_bottle_id": bottle_id, "flower_id": flower_id })
+    );
+    let after: Value = serde_json::from_str(&ins_after_raw).expect("parse composite after");
+    assert_eq!(after, key);
+
+    let del_op: String = rows[1].get("op");
+    let del_before_raw: String = rows[1]
+        .get::<Option<String>, _>("before_json")
+        .expect("DELETE before_json must exist");
+    let del_after_raw: Option<String> = rows[1].get("after_json");
+    assert_eq!(del_op, "DELETE");
+    let del_before: Value = serde_json::from_str(&del_before_raw).expect("parse composite before");
+    assert_eq!(del_before, key);
+    assert!(del_after_raw.is_none());
+}
+
+#[tokio::test]
+async fn audit_triggers_are_suppressed_when_replay_mode_is_enabled() {
+    let db: TestDb = TestDb::new().await;
+    let ts: &str = "2026-12-11T12:00:00.000+09:00";
+
+    sqlx::query("UPDATE tx_runtime_context SET replay_mode = 1 WHERE id = 1")
+        .execute(&db.pool)
+        .await
+        .expect("enable replay_mode");
+
+    sqlx::query(
+        "INSERT INTO users (username, email_hash, password_hash, created_at, updated_at) \
+         VALUES ('replayed_user', 'rep_e', 'rep_p', ?, ?)",
+    )
+    .bind(ts)
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .expect("insert user under replay_mode");
+
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tx_change_buffer")
+        .fetch_one(&db.pool)
+        .await
+        .expect("count buffer");
+    assert_eq!(
+        count, 0,
+        "audit triggers must not capture writes while replay_mode = 1"
+    );
+}
+
+// =============================================================================
+// スキーマ ⇔ 監査トリガー構造照合エンジン
+// =============================================================================
+
+async fn verify_audit_triggers_match_schema(pool: &SqlitePool) -> Result<(), Vec<String>> {
+    let mut errors: Vec<String> = Vec::new();
+
+    let audited_set: BTreeSet<&str> = AUDITED_TABLES.iter().copied().collect();
+    let excluded_set: BTreeSet<&str> = EXCLUDED_TABLES.iter().copied().collect();
+
+    // 1. sqlite_master 上のすべてのユーザーテーブルがいずれかに明示分類されていることを検証する。
+    let actual_tables: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master \
+         WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name != '_sqlx_migrations' \
+         ORDER BY name",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("query tables");
+
+    let actual_set: BTreeSet<&str> = actual_tables.iter().map(String::as_str).collect();
+
+    for table in &actual_set {
+        if !audited_set.contains(table) && !excluded_set.contains(table) {
+            errors.push(format!(
+                "unclassified table '{table}': add to AUDITED_TABLES (with triggers) or EXCLUDED_TABLES"
+            ));
+        }
+    }
+    for expected in audited_set.union(&excluded_set) {
+        if !actual_set.contains(expected) {
+            errors.push(format!("expected table '{expected}' does not exist in DB"));
+        }
+    }
+
+    // 2. sqlite_master から全トリガー定義を読み込む。
+    let trigger_rows: Vec<SqliteRow> =
+        sqlx::query("SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'trigger'")
+            .fetch_all(pool)
+            .await
+            .expect("query triggers");
+
+    let mut triggers_by_name: HashMap<String, (String, String)> = HashMap::new();
+    for row in trigger_rows {
+        let name: String = row.get("name");
+        let tbl_name: String = row.get("tbl_name");
+        let sql: String = row.get("sql");
+        triggers_by_name.insert(name, (tbl_name, sql));
+    }
+
+    // 3. 対象外テーブルに誤って監査トリガーが付いていないことを検証する。
+    for excluded in &excluded_set {
+        let suffixes: [&str; 3] = ["insert", "update", "delete"];
+        for suffix in suffixes {
+            let trig: String = format!("audit_{excluded}_{suffix}");
+            if triggers_by_name.contains_key(&trig) {
+                errors.push(format!(
+                    "excluded table '{excluded}' unexpectedly has audit trigger '{trig}'"
+                ));
+            }
+        }
+    }
+
+    // 4. 各監査対象テーブルの PRAGMA table_info（全カラム・PK）と 3 トリガーを突き合わせる。
+    for table in &audited_set {
+        if !actual_set.contains(table) {
+            continue;
+        }
+        let (all_columns, pk_columns): (BTreeSet<String>, BTreeSet<String>) =
+            fetch_table_columns_and_pks(pool, table).await;
+
+        verify_single_trigger(
+            &triggers_by_name,
+            table,
+            "insert",
+            &all_columns,
+            &pk_columns,
+            &mut errors,
+        );
+        verify_single_trigger(
+            &triggers_by_name,
+            table,
+            "update",
+            &all_columns,
+            &pk_columns,
+            &mut errors,
+        );
+        verify_single_trigger(
+            &triggers_by_name,
+            table,
+            "delete",
+            &all_columns,
+            &pk_columns,
+            &mut errors,
+        );
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+fn verify_single_trigger(
+    triggers: &HashMap<String, (String, String)>,
+    table: &str,
+    op: &str,
+    expected_columns: &BTreeSet<String>,
+    pk_columns: &BTreeSet<String>,
+    errors: &mut Vec<String>,
+) {
+    let trig_name: String = format!("audit_{table}_{op}");
+    let Some((tbl_name, sql)) = triggers.get(&trig_name) else {
+        errors.push(format!("missing trigger '{trig_name}' on table '{table}'"));
+        return;
+    };
+
+    if tbl_name != table {
+        errors.push(format!(
+            "trigger '{trig_name}' targets '{tbl_name}' instead of '{table}'"
+        ));
+    }
+
+    if !sql.contains("replay_mode") {
+        errors.push(format!(
+            "trigger '{trig_name}' is missing tx_runtime_context.replay_mode guard"
+        ));
+    }
+
+    let json_objects: Vec<Vec<(String, String)>> = extract_json_object_pairs(sql);
+
+    match op {
+        "insert" => {
+            if json_objects.len() != 2 {
+                errors.push(format!(
+                    "trigger '{trig_name}' expected 2 json_object() calls (record_key, after), found {}",
+                    json_objects.len()
+                ));
+                return;
+            }
+            check_json_object_mapping(
+                &trig_name,
+                "record_key_json",
+                &json_objects[0],
+                pk_columns,
+                "NEW",
+                errors,
+            );
+            check_json_object_mapping(
+                &trig_name,
+                "after_json",
+                &json_objects[1],
+                expected_columns,
+                "NEW",
+                errors,
+            );
+        }
+        "update" => {
+            if json_objects.len() != 3 {
+                errors.push(format!(
+                    "trigger '{trig_name}' expected 3 json_object() calls (record_key, before, after), found {}",
+                    json_objects.len()
+                ));
+                return;
+            }
+            check_json_object_mapping(
+                &trig_name,
+                "record_key_json",
+                &json_objects[0],
+                pk_columns,
+                "NEW",
+                errors,
+            );
+            check_json_object_mapping(
+                &trig_name,
+                "before_json",
+                &json_objects[1],
+                expected_columns,
+                "OLD",
+                errors,
+            );
+            check_json_object_mapping(
+                &trig_name,
+                "after_json",
+                &json_objects[2],
+                expected_columns,
+                "NEW",
+                errors,
+            );
+        }
+        "delete" => {
+            if json_objects.len() != 2 {
+                errors.push(format!(
+                    "trigger '{trig_name}' expected 2 json_object() calls (record_key, before), found {}",
+                    json_objects.len()
+                ));
+                return;
+            }
+            check_json_object_mapping(
+                &trig_name,
+                "record_key_json",
+                &json_objects[0],
+                pk_columns,
+                "OLD",
+                errors,
+            );
+            check_json_object_mapping(
+                &trig_name,
+                "before_json",
+                &json_objects[1],
+                expected_columns,
+                "OLD",
+                errors,
+            );
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn check_json_object_mapping(
+    trig_name: &str,
+    slot_name: &str,
+    pairs: &[(String, String)],
+    expected_cols: &BTreeSet<String>,
+    expected_prefix: &str,
+    errors: &mut Vec<String>,
+) {
+    let mut actual_cols: BTreeSet<String> = BTreeSet::new();
+    for (key, expr) in pairs {
+        if !actual_cols.insert(key.clone()) {
+            errors.push(format!(
+                "trigger '{trig_name}' ({slot_name}) has duplicate JSON key '{key}'"
+            ));
+        }
+        let expected_expr: String = format!("{expected_prefix}.{key}");
+        if expr != &expected_expr {
+            errors.push(format!(
+                "trigger '{trig_name}' ({slot_name}) key '{key}' maps to '{expr}', expected '{expected_expr}'"
+            ));
+        }
+    }
+
+    for missing in expected_cols.difference(&actual_cols) {
+        errors.push(format!(
+            "trigger '{trig_name}' ({slot_name}) is missing column '{missing}'"
+        ));
+    }
+    for extra in actual_cols.difference(expected_cols) {
+        errors.push(format!(
+            "trigger '{trig_name}' ({slot_name}) references unknown column '{extra}'"
+        ));
+    }
+}
+
+/// トリガー SQL 内の全 `json_object('k1', PREFIX.c1, ...)` 呼び出しを `(key, expr)` ペア列へ抽出する。
+fn extract_json_object_pairs(sql: &str) -> Vec<Vec<(String, String)>> {
+    let mut results: Vec<Vec<(String, String)>> = Vec::new();
+    let needle: &str = "json_object(";
+    let mut search_from: usize = 0;
+
+    while let Some(rel_idx) = sql[search_from..].find(needle) {
+        let start: usize = search_from + rel_idx + needle.len();
+        let Some(end_rel) = sql[start..].find(')') else {
+            break;
+        };
+        let inside: &str = &sql[start..start + end_rel];
+        let tokens: Vec<String> = inside
+            .split(',')
+            .map(|part: &str| part.trim().to_string())
+            .filter(|part: &String| !part.is_empty())
+            .collect();
+
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        for chunk in tokens.chunks(2) {
+            if chunk.len() == 2 {
+                let key: String = chunk[0].trim_matches('\'').to_string();
+                let expr: String = chunk[1].clone();
+                pairs.push((key, expr));
+            }
+        }
+        results.push(pairs);
+        search_from = start + end_rel + 1;
+    }
+
+    results
+}
+
+async fn fetch_table_columns(pool: &SqlitePool, table: &str) -> BTreeSet<String> {
+    let (all_columns, _pk_columns): (BTreeSet<String>, BTreeSet<String>) =
+        fetch_table_columns_and_pks(pool, table).await;
+    all_columns
+}
+
+async fn fetch_table_columns_and_pks(
+    pool: &SqlitePool,
+    table: &str,
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    let query: String = format!("PRAGMA table_info(\"{table}\")");
+    let rows: Vec<SqliteRow> = sqlx::query(&query)
+        .fetch_all(pool)
+        .await
+        .expect("pragma table_info");
+
+    let mut all_columns: BTreeSet<String> = BTreeSet::new();
+    let mut pk_columns: BTreeSet<String> = BTreeSet::new();
+
+    for row in rows {
+        let name: String = row.get("name");
+        let pk: i64 = row.get("pk");
+        all_columns.insert(name.clone());
+        if pk > 0 {
+            pk_columns.insert(name);
+        }
+    }
+
+    (all_columns, pk_columns)
+}
+
+fn assert_json_object_keys_equal(value: &Value, expected_columns: &BTreeSet<String>) {
+    let obj: &Map<String, Value> = value
+        .as_object()
+        .expect("audit buffer row image must be a JSON object");
+    let actual: BTreeSet<String> = obj.keys().cloned().collect();
+    assert_eq!(&actual, expected_columns);
+}

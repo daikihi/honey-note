@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "common-type",
     "common",
+    "v2-core",
     "front",
     "server",
     "batchs"

@@ -1,0 +1,102 @@
+//! Phase 1 テストダブル（`FaultJournalSink` および `FixedJstClock`）の自己検証テスト。
+
+mod common;
+
+use common::fake_clock::default_test_clock;
+use common::fault_journal::{FaultJournalSink, JournalFault, SimulatedSegment};
+use std::sync::Arc;
+use v2_core::clock::{Clock, FixedJstClock};
+use v2_core::error::{JournalError, JournalErrorKind};
+use v2_core::logging::journal::{JournalSink, JournalWriteReceipt};
+
+#[test]
+fn fake_clock_helper_starts_at_known_jst_timestamp_and_steps() {
+    let clock: Arc<FixedJstClock> = default_test_clock();
+    assert_eq!(
+        clock.now().to_rfc3339_millis(),
+        "2026-12-11T12:00:00.000+09:00"
+    );
+    clock.advance_seconds(10);
+    assert_eq!(
+        clock.now().to_rfc3339_millis(),
+        "2026-12-11T12:00:10.000+09:00"
+    );
+}
+
+#[test]
+fn fault_journal_injects_write_failure_without_recording_payload() {
+    let sink: FaultJournalSink = FaultJournalSink::new();
+    sink.set_fault(JournalFault::FailWriteOnCall(1));
+
+    let err: JournalError = sink
+        .append_and_sync(br#"{"event":"transaction.prepared"}"#)
+        .expect_err("expected injected write failure");
+    assert_eq!(err.kind, JournalErrorKind::WriteFailed);
+    assert_eq!(sink.write_calls(), 1);
+    assert_eq!(sink.sync_calls(), 0);
+    assert!(sink.active_segment().records.is_empty());
+}
+
+#[test]
+fn fault_journal_injects_sync_failure_after_append() {
+    let sink: FaultJournalSink = FaultJournalSink::new();
+    sink.set_fault(JournalFault::FailSyncOnCall(1));
+
+    let err: JournalError = sink
+        .append_and_sync(br#"{"event":"transaction.prepared"}"#)
+        .expect_err("expected injected sync failure");
+    assert_eq!(err.kind, JournalErrorKind::SyncFailed);
+    assert_eq!(sink.write_calls(), 1);
+    assert_eq!(sink.sync_calls(), 1);
+    assert_eq!(sink.active_segment().records.len(), 1);
+    assert_eq!(sink.synced_record_count(), 0);
+}
+
+#[test]
+fn fault_journal_simulates_partial_write_truncated_tail() {
+    let sink: FaultJournalSink = FaultJournalSink::new();
+    sink.set_fault(JournalFault::PartialWriteOnCall {
+        call: 1,
+        keep_bytes: 7,
+    });
+
+    let err: JournalError = sink
+        .append_record(br#"{"event":"transaction.prepared"}"#)
+        .expect_err("expected partial write failure");
+    assert_eq!(err.kind, JournalErrorKind::WriteFailed);
+    assert_eq!(err.byte_offset, Some(0));
+    let active: SimulatedSegment = sink.active_segment();
+    assert_eq!(active.records.len(), 1);
+    assert_eq!(active.records[0], br#"{"event"#);
+    assert_eq!(active.total_bytes, 7);
+}
+
+#[test]
+fn fault_journal_rotates_segment_without_splitting_records() {
+    // 64 MiB ローテーション境界の判定ロジックを小さい閾値で決定的に検証する。
+    let sink: FaultJournalSink = FaultJournalSink::with_threshold(20);
+
+    let r1: JournalWriteReceipt = sink
+        .append_and_sync(b"123456789012345") // 15 バイト -> セグメント 1 に収まる
+        .expect("first write");
+    assert_eq!(r1.segment_name, "recovery-000001.open");
+    assert_eq!(r1.byte_offset, 0);
+    assert!(!r1.rotated);
+
+    let r2: JournalWriteReceipt = sink
+        .append_and_sync(b"abcdefghij") // 10 バイト -> 15 + 10 = 25 > 20 -> 先にローテーション
+        .expect("second write triggers rotation");
+    assert_eq!(r2.segment_name, "recovery-000002.open");
+    assert_eq!(r2.byte_offset, 0);
+    assert!(r2.rotated);
+
+    let finalized: Vec<SimulatedSegment> = sink.finalized_segments();
+    assert_eq!(finalized.len(), 1);
+    assert_eq!(finalized[0].name, "recovery-000001.jsonl");
+    assert_eq!(finalized[0].records, vec![b"123456789012345".to_vec()]);
+
+    let active: SimulatedSegment = sink.active_segment();
+    assert_eq!(active.name, "recovery-000002.open");
+    assert_eq!(active.records, vec![b"abcdefghij".to_vec()]);
+    assert_eq!(sink.synced_record_count(), 2);
+}

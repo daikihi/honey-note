@@ -1,0 +1,126 @@
+//! トランザクション境界制御エラー（BEGIN / PREPARE / COMMIT / ROLLBACK）。
+//!
+//! 不変条件（Invariant）:
+//! - 先行エラー後の明示的 `ROLLBACK` が失敗した場合、`TransactionError::RollbackFailed` は
+//!   **元のエラーと Rollback エラーの双方を消失させずに保持**しなければならない（設計仕様 §7.5）。
+
+use crate::error::core_error::CoreError;
+use crate::error::db_error::SqliteErrorCode;
+use crate::error::transaction_outcome::TransactionOutcome;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// トランザクション制御に失敗したライフサイクル段階。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransactionStage {
+    Begin,
+    Prepare,
+    Commit,
+    Rollback,
+}
+
+/// トランザクション制御の失敗を表現するエラー。
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum TransactionError {
+    /// トランザクション開始失敗（例: `BEGIN IMMEDIATE` が `SQLITE_BUSY` でタイムアウト）。
+    #[error("transaction begin failed (code={sqlite_code:?}): {message}")]
+    BeginFailed {
+        sqlite_code: Option<SqliteErrorCode>,
+        message: String,
+    },
+
+    /// `COMMIT` 制御の失敗（成否を断定できない場合は `outcome = TransactionOutcome::Unknown`）。
+    #[error("transaction commit failed (outcome={outcome}, code={sqlite_code:?}): {message}")]
+    CommitFailed {
+        outcome: TransactionOutcome,
+        sqlite_code: Option<SqliteErrorCode>,
+        message: String,
+    },
+
+    /// 先行エラーに伴う明示的 `ROLLBACK` 失敗（元エラーと Rollback エラーの双方を保持）。
+    #[error("transaction rollback failed (code={rollback_sqlite_code:?}): rollback_error='{rollback_message}', original_error='{original}'")]
+    RollbackFailed {
+        original: Box<CoreError>,
+        rollback_sqlite_code: Option<SqliteErrorCode>,
+        rollback_message: String,
+    },
+}
+
+impl TransactionError {
+    /// 失敗が発生したトランザクション段階（`TransactionStage`）を返す。
+    pub const fn stage(&self) -> TransactionStage {
+        match self {
+            Self::BeginFailed { .. } => TransactionStage::Begin,
+            Self::CommitFailed { .. } => TransactionStage::Commit,
+            Self::RollbackFailed { .. } => TransactionStage::Rollback,
+        }
+    }
+
+    /// このエラーが示す最終観測結果（`TransactionOutcome`）を返す。
+    pub const fn outcome(&self) -> TransactionOutcome {
+        match self {
+            Self::BeginFailed { .. } => TransactionOutcome::NotStarted,
+            Self::CommitFailed { outcome, .. } => *outcome,
+            Self::RollbackFailed { .. } => TransactionOutcome::RollbackFailed,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TransactionError, TransactionStage};
+    use crate::error::{
+        CoreError, JournalError, JournalErrorKind, SqliteErrorCode, TransactionOutcome,
+    };
+
+    #[test]
+    fn rollback_failed_preserves_both_original_and_rollback_errors() {
+        let original: CoreError = CoreError::Journal(JournalError::new(
+            JournalErrorKind::SyncFailed,
+            Some("recovery-000001.open".to_string()),
+            Some(128),
+            "disk sync failed",
+        ));
+
+        let err: TransactionError = TransactionError::RollbackFailed {
+            original: Box::new(original.clone()),
+            rollback_sqlite_code: SqliteErrorCode::from_code_str("5"),
+            rollback_message: "database is locked during rollback".to_string(),
+        };
+
+        assert_eq!(err.stage(), TransactionStage::Rollback);
+        assert_eq!(err.outcome(), TransactionOutcome::RollbackFailed);
+
+        match &err {
+            TransactionError::RollbackFailed {
+                original: preserved,
+                rollback_sqlite_code,
+                rollback_message,
+            } => {
+                assert_eq!(**preserved, original);
+                assert_eq!(
+                    rollback_sqlite_code.map(|c: SqliteErrorCode| c.primary_code),
+                    Some(SqliteErrorCode::SQLITE_BUSY)
+                );
+                assert!(rollback_message.contains("locked"));
+            }
+            _ => panic!("expected RollbackFailed"),
+        }
+
+        let display: String = err.to_string();
+        assert!(display.contains("disk sync failed"));
+        assert!(display.contains("database is locked during rollback"));
+    }
+
+    #[test]
+    fn commit_failed_preserves_uncertain_outcome() {
+        let err: TransactionError = TransactionError::CommitFailed {
+            outcome: TransactionOutcome::Unknown,
+            sqlite_code: None,
+            message: "connection dropped during commit".to_string(),
+        };
+        assert_eq!(err.stage(), TransactionStage::Commit);
+        assert_eq!(err.outcome(), TransactionOutcome::Unknown);
+    }
+}
