@@ -9,7 +9,7 @@
 //! - 本番・バッチ・テストのすべてが `resources/db_v2/migrations/` の同一マイグレーションを適用する。
 
 use crate::error::{CoreError, DbOperationError};
-use sqlx::migrate::Migrator;
+use sqlx::migrate::{MigrateError, Migrator};
 use sqlx::pool::PoolConnection;
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous,
@@ -87,13 +87,19 @@ pub async fn connect_pool(config: &V2SqliteConfig) -> Result<SqlitePool, CoreErr
 }
 
 /// 埋め込み済みの HoneyNote v2 マイグレーション群を `pool` に適用する。
+///
+/// SQL 実行に伴うエラー（`SQLITE_BUSY` や制約違反等）は `CoreError::from_sqlx` へ委譲し、
+/// SQLite の元エラーコードおよび BUSY 分類を保持する。
 pub async fn apply_v2_migrations(pool: &SqlitePool) -> Result<(), CoreError> {
-    V2_MIGRATOR.run(pool).await.map_err(|err| {
-        CoreError::DbOperation(DbOperationError {
+    V2_MIGRATOR.run(pool).await.map_err(|err: MigrateError| match err {
+        MigrateError::Execute(sqlx_err) | MigrateError::ExecuteMigration(sqlx_err, _) => {
+            CoreError::from_sqlx(sqlx_err)
+        }
+        other => CoreError::DbOperation(DbOperationError {
             sqlite_code: None,
             is_busy: false,
-            message: format!("failed to apply v2 migrations: {err}"),
-        })
+            message: format!("failed to apply v2 migrations: {other}"),
+        }),
     })
 }
 

@@ -33,17 +33,19 @@ impl PositiveGrams {
         source_location: impl Into<String>,
         field: impl Into<String>,
     ) -> Result<Self, DataIntegrityError> {
+        let source_location: String = source_location.into();
+        let field: String = field.into();
         let u32_val: u32 = u32::try_from(raw).map_err(|_| {
             DataIntegrityError::new(
-                source_location.into(),
-                field.into(),
+                source_location.clone(),
+                field.clone(),
                 format!("persisted volume_grams out of 1..=u32::MAX range: {raw}"),
             )
         })?;
         let non_zero: NonZeroU32 = NonZeroU32::new(u32_val).ok_or_else(|| {
             DataIntegrityError::new(
-                "positive_grams",
-                "volume_grams",
+                source_location,
+                field,
                 "persisted volume_grams must be >= 1, got 0",
             )
         })?;
@@ -96,11 +98,19 @@ mod tests {
         assert_eq!(max.as_db_i64(), i64::from(u32::MAX));
     }
 
-    /// DB 読込時の 0・負数・u32::MAX 超過を DataIntegrityError で拒否すること
+    /// DB 読込時の 0・負数・u32::MAX 超過を DataIntegrityError で拒否し、呼び出し元の位置情報を保持すること
     #[test]
     fn db_loader_rejects_zero_negative_and_overflow() {
-        assert!(PositiveGrams::from_db_i64(0, "honey_product_variants", "volume_grams").is_err());
-        assert!(PositiveGrams::from_db_i64(-10, "honey_product_variants", "volume_grams").is_err());
+        let zero_err = PositiveGrams::from_db_i64(0, "honey_product_variants", "volume_grams")
+            .expect_err("0 must fail");
+        assert_eq!(zero_err.source_location, "honey_product_variants");
+        assert_eq!(zero_err.field, "volume_grams");
+
+        let neg_err = PositiveGrams::from_db_i64(-10, "honey_product_variants", "volume_grams")
+            .expect_err("negative must fail");
+        assert_eq!(neg_err.source_location, "honey_product_variants");
+        assert_eq!(neg_err.field, "volume_grams");
+
         let over: i64 = i64::from(u32::MAX) + 1;
         assert!(
             PositiveGrams::from_db_i64(over, "honey_product_variants", "volume_grams").is_err()

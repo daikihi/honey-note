@@ -8,7 +8,7 @@ use crate::error::dao_conversion::DaoConversionError;
 use crate::error::data_integrity::DataIntegrityError;
 use crate::error::db_error::{
     extract_sqlite_code, DbConstraintError, DbConstraintKind, DbOperationError, DbReadError,
-    SqliteErrorCode,
+    DbReadErrorKind, SqliteErrorCode,
 };
 use crate::error::domain_validation::DomainValidationError;
 use crate::error::error_code::ErrorCode;
@@ -104,18 +104,23 @@ impl CoreError {
                 }
             }
             sqlx::Error::Decode(inner) => Self::DbRead(DbReadError {
+                kind: DbReadErrorKind::Decode,
                 message: inner.to_string(),
             }),
             sqlx::Error::ColumnIndexOutOfBounds { index, len } => Self::DbRead(DbReadError {
+                kind: DbReadErrorKind::ColumnIndexOutOfBounds,
                 message: format!("column index {index} out of bounds (len={len})"),
             }),
             sqlx::Error::ColumnNotFound(col) => Self::DbRead(DbReadError {
+                kind: DbReadErrorKind::ColumnNotFound,
                 message: format!("column not found: {col}"),
             }),
             sqlx::Error::ColumnDecode { index, source } => Self::DbRead(DbReadError {
+                kind: DbReadErrorKind::Decode,
                 message: format!("failed to decode column {index}: {source}"),
             }),
             sqlx::Error::RowNotFound => Self::DbRead(DbReadError {
+                kind: DbReadErrorKind::RowNotFound,
                 message: "row not found".to_string(),
             }),
             other => Self::DbOperation(DbOperationError {
@@ -132,8 +137,8 @@ mod tests {
     use super::CoreError;
     use crate::error::{
         DaoConversionError, DataIntegrityError, DbConstraintError, DbConstraintKind,
-        DbOperationError, DbReadError, DomainValidationError, ErrorCode, JournalError,
-        JournalErrorKind, TransactionError,
+        DbOperationError, DbReadError, DbReadErrorKind, DomainValidationError, ErrorCode,
+        JournalError, JournalErrorKind, TransactionError,
     };
 
     /// CoreError の各バリアントが一意に対応する ErrorCode へ分類されること
@@ -167,6 +172,7 @@ mod tests {
             ),
             (
                 CoreError::DbRead(DbReadError {
+                    kind: DbReadErrorKind::RowNotFound,
                     message: "read".to_string(),
                 }),
                 ErrorCode::DbReadError,
@@ -198,14 +204,30 @@ mod tests {
         }
     }
 
-    /// sqlx の RowNotFound や ColumnNotFound が DbReadError へ分類されること
+    /// sqlx の RowNotFound・ColumnNotFound・ColumnIndexOutOfBounds が原因種別付き DbReadError へ分類されること
     #[test]
     fn classifies_sqlx_decode_and_row_not_found_as_db_read() {
         let err: CoreError = CoreError::from_sqlx(sqlx::Error::RowNotFound);
         assert_eq!(err.error_code(), ErrorCode::DbReadError);
+        match err {
+            CoreError::DbRead(r) => assert_eq!(r.kind, DbReadErrorKind::RowNotFound),
+            other => panic!("expected DbRead(RowNotFound), got {other:?}"),
+        }
 
         let col_err: CoreError =
             CoreError::from_sqlx(sqlx::Error::ColumnNotFound("missing".to_string()));
         assert_eq!(col_err.error_code(), ErrorCode::DbReadError);
+        match col_err {
+            CoreError::DbRead(r) => assert_eq!(r.kind, DbReadErrorKind::ColumnNotFound),
+            other => panic!("expected DbRead(ColumnNotFound), got {other:?}"),
+        }
+
+        let idx_err: CoreError =
+            CoreError::from_sqlx(sqlx::Error::ColumnIndexOutOfBounds { index: 5, len: 2 });
+        assert_eq!(idx_err.error_code(), ErrorCode::DbReadError);
+        match idx_err {
+            CoreError::DbRead(r) => assert_eq!(r.kind, DbReadErrorKind::ColumnIndexOutOfBounds),
+            other => panic!("expected DbRead(ColumnIndexOutOfBounds), got {other:?}"),
+        }
     }
 }

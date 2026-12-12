@@ -112,7 +112,8 @@ CREATE TABLE honey_products (
     origin_city TEXT NULL,
     note TEXT NULL,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    UNIQUE (id, owner_user_id)
 ) STRICT;
 
 -- カタログ商品と蜜源花の多対多関連。
@@ -133,7 +134,9 @@ CREATE TABLE honey_product_variants (
     volume_grams INTEGER NULL CHECK (volume_grams BETWEEN 1 AND 4294967295),
     note TEXT NULL,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    UNIQUE (id, product_id, owner_user_id),
+    FOREIGN KEY (product_id, owner_user_id) REFERENCES honey_products(id, owner_user_id)
 ) STRICT;
 
 -- =============================================================================
@@ -161,7 +164,9 @@ CREATE TABLE honey_bottles (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE (owner_user_id, serial_number),
-    UNIQUE (owner_user_id, user_management_number)
+    UNIQUE (owner_user_id, user_management_number),
+    FOREIGN KEY (variant_id, product_id, owner_user_id)
+        REFERENCES honey_product_variants(id, product_id, owner_user_id)
 ) STRICT;
 
 -- ボトルと 1:1 の商品・バリエーション値スナップショット。
@@ -350,3 +355,62 @@ CREATE INDEX idx_honey_bottle_memos_owner_user_id ON honey_bottle_memos(owner_us
 
 CREATE INDEX idx_idempotency_keys_commit_seq ON idempotency_keys(commit_seq);
 CREATE INDEX idx_db_transactions_actor_user_id ON db_transactions(actor_user_id);
+
+-- =============================================================================
+-- 6. データ不変条件・制御行保護ガードトリガー（監査バッファには書き込まない）
+-- =============================================================================
+
+-- 監査制御行（id = 1）の誤削除を防ぎ、無記録書き込みを構造的に遮断する。
+CREATE TRIGGER guard_tx_runtime_context_no_delete
+BEFORE DELETE ON tx_runtime_context
+FOR EACH ROW
+BEGIN
+    SELECT RAISE(ABORT, 'tx_runtime_context control row cannot be deleted');
+END;
+
+-- 物理ボトルの不変項目（serial_number / owner_user_id / created_at）の変更を拒否する。
+CREATE TRIGGER guard_honey_bottles_immutable_fields
+BEFORE UPDATE ON honey_bottles
+FOR EACH ROW
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
+     AND (
+         NEW.serial_number <> OLD.serial_number
+         OR NEW.owner_user_id <> OLD.owner_user_id
+         OR NEW.created_at <> OLD.created_at
+     )
+BEGIN
+    SELECT RAISE(ABORT, 'honey_bottles immutable fields (serial_number, owner_user_id, created_at) cannot be modified');
+END;
+
+-- 既発行の高水位以下の連番を再利用してボトル登録することを拒否する。
+-- （通常採番では BEGIN IMMEDIATE 内で新ボトル挿入後に user_bottle_sequences.last_serial を更新する）
+CREATE TRIGGER guard_honey_bottles_no_serial_reuse
+BEFORE INSERT ON honey_bottles
+FOR EACH ROW
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
+     AND NEW.serial_number <= COALESCE(
+         (SELECT last_serial FROM user_bottle_sequences WHERE user_id = NEW.owner_user_id),
+         0
+     )
+BEGIN
+    SELECT RAISE(ABORT, 'honey_bottles.serial_number must exceed user_bottle_sequences.last_serial');
+END;
+
+-- ユーザー内連番高水位（last_serial）の減少を拒否する。
+CREATE TRIGGER guard_user_bottle_sequences_no_decrease
+BEFORE UPDATE ON user_bottle_sequences
+FOR EACH ROW
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
+     AND NEW.last_serial < OLD.last_serial
+BEGIN
+    SELECT RAISE(ABORT, 'user_bottle_sequences.last_serial cannot decrease');
+END;
+
+-- ユーザー内連番高水位行の削除を拒否する。
+CREATE TRIGGER guard_user_bottle_sequences_no_delete
+BEFORE DELETE ON user_bottle_sequences
+FOR EACH ROW
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
+BEGIN
+    SELECT RAISE(ABORT, 'user_bottle_sequences high-water mark row cannot be deleted');
+END;

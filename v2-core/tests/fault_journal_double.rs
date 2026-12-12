@@ -55,7 +55,7 @@ fn fault_journal_injects_sync_failure_after_append() {
     assert_eq!(sink.synced_record_count(), 0);
 }
 
-/// FaultJournalSink が書き込み途中の部分書き込み（末尾破損）をシミュレートできること
+/// FaultJournalSink が書き込み途中の部分書き込み（末尾破損）を断片として保持し、耐久件数に含めないこと
 #[test]
 fn fault_journal_simulates_partial_write_truncated_tail() {
     let sink: FaultJournalSink = FaultJournalSink::new();
@@ -70,9 +70,36 @@ fn fault_journal_simulates_partial_write_truncated_tail() {
     assert_eq!(err.kind, JournalErrorKind::WriteFailed);
     assert_eq!(err.byte_offset, Some(0));
     let active: SimulatedSegment = sink.active_segment();
-    assert_eq!(active.records.len(), 1);
-    assert_eq!(active.records[0], br#"{"event"#);
+    assert!(active.records.is_empty());
+    assert_eq!(active.partial_fragments.len(), 1);
+    assert_eq!(active.partial_fragments[0], br#"{"event"#);
     assert_eq!(active.total_bytes, 7);
+
+    // 部分書込後に sync しても耐久レコード件数は 0 のままであり、次の正常追記・同期で 1 になる。
+    sink.sync().expect("sync after partial write");
+    assert_eq!(sink.synced_record_count(), 0);
+
+    sink.append_and_sync(br#"{"event":"operation.completed"}"#)
+        .expect("subsequent valid write");
+    assert_eq!(sink.synced_record_count(), 1);
+}
+
+/// keep_bytes = 0 の部分書込後に sync しても耐久件数が 0 のまま過大計上されないこと
+#[test]
+fn fault_journal_zero_byte_partial_write_is_excluded_from_synced_count() {
+    let sink: FaultJournalSink = FaultJournalSink::new();
+    sink.set_fault(JournalFault::PartialWriteOnCall {
+        call: 1,
+        keep_bytes: 0,
+    });
+
+    assert!(sink.append_record(br#"{"event":"x"}"#).is_err());
+    sink.sync().expect("sync");
+    assert_eq!(sink.synced_record_count(), 0);
+
+    sink.append_and_sync(br#"{"event":"y"}"#)
+        .expect("valid write after zero-byte partial");
+    assert_eq!(sink.synced_record_count(), 1);
 }
 
 /// FaultJournalSink が閾値超過時にレコードを分割せず .open -> .jsonl へローテーションすること

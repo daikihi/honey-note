@@ -2,26 +2,28 @@
 //!
 //! 不変条件（Invariants、設計仕様 §2.1・§2.3）:
 //! - すべての観察属性および `memo` が `None` となる空の観察は禁止する（メモのみの観察は可能）。
+//! - 自由記述の単一行属性（`color_category`, `color_hex`, `aroma_type`, `usage`, `tags`）も
+//!   `SingleLineText`（Trim + NFC・空文字/空白のみ/制御文字拒否）で統一し、空白のみ文字列による
+//!   空観察チェックのすり抜けを型レベルで防ぐ。
 //! - `Archived` 状態のボトルに対して新規観察を追加してはならない。
-//! - 感覚評価 7 項目は既存 v1 既知 raw 値に基づく型安全 enum で保持する。
 
 use crate::clock::JstDateTime;
 use crate::domain::entity::HoneyBottle;
 use crate::domain::id::{HoneyBottleId, ObservationId, UserId};
 use crate::domain::values::{
     Acidity, AromaIntensity, BottleMemoBody, CrystalTexture, CrystallizationLevel, Finish,
-    Mouthfeel, ObservationPreference, SweetnessIntensity,
+    Mouthfeel, ObservationPreference, SingleLineText, SweetnessIntensity,
 };
 use crate::error::{DataIntegrityError, DomainValidationError};
 
-/// 観察 1 件に含まれる感覚評価・色・用途・メモ属性群。
+/// 観察 1 件に含まれる感覚評価・色・用途・メモ属性群（すべて正規化・検証済みの値オブジェクト）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ObservationAttributes {
-    pub color_category: Option<String>,
-    pub color_hex: Option<String>,
+    pub color_category: Option<SingleLineText>,
+    pub color_hex: Option<SingleLineText>,
     pub color_note: Option<BottleMemoBody>,
     pub aroma_intensity: Option<AromaIntensity>,
-    pub aroma_type: Option<String>,
+    pub aroma_type: Option<SingleLineText>,
     pub aroma_note: Option<BottleMemoBody>,
     pub sweetness_intensity: Option<SweetnessIntensity>,
     pub acidity: Option<Acidity>,
@@ -31,8 +33,8 @@ pub struct ObservationAttributes {
     pub crystallization_level: Option<CrystallizationLevel>,
     pub crystal_texture: Option<CrystalTexture>,
     pub preference: Option<ObservationPreference>,
-    pub usage: Option<String>,
-    pub tags: Option<String>,
+    pub usage: Option<SingleLineText>,
+    pub tags: Option<SingleLineText>,
     pub memo: Option<BottleMemoBody>,
 }
 
@@ -62,12 +64,12 @@ impl ObservationAttributes {
 /// `honey_observations` に対応する追記型観察エンティティ。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HoneyObservation {
-    pub id: ObservationId,
-    pub honey_bottle_id: HoneyBottleId,
-    pub owner_user_id: UserId,
-    pub observed_at: JstDateTime,
-    pub attributes: ObservationAttributes,
-    pub created_at: JstDateTime,
+    id: ObservationId,
+    honey_bottle_id: HoneyBottleId,
+    owner_user_id: UserId,
+    observed_at: JstDateTime,
+    attributes: ObservationAttributes,
+    created_at: JstDateTime,
 }
 
 impl HoneyObservation {
@@ -92,7 +94,7 @@ impl HoneyObservation {
 
         Ok(Self {
             id,
-            honey_bottle_id: bottle.id,
+            honey_bottle_id: bottle.id(),
             owner_user_id: actor,
             observed_at,
             attributes,
@@ -125,6 +127,30 @@ impl HoneyObservation {
             created_at,
         })
     }
+
+    pub const fn id(&self) -> ObservationId {
+        self.id
+    }
+
+    pub const fn honey_bottle_id(&self) -> HoneyBottleId {
+        self.honey_bottle_id
+    }
+
+    pub const fn owner_user_id(&self) -> UserId {
+        self.owner_user_id
+    }
+
+    pub const fn observed_at(&self) -> JstDateTime {
+        self.observed_at
+    }
+
+    pub fn attributes(&self) -> &ObservationAttributes {
+        &self.attributes
+    }
+
+    pub const fn created_at(&self) -> JstDateTime {
+        self.created_at
+    }
 }
 
 #[cfg(test)]
@@ -133,28 +159,28 @@ mod tests {
     use crate::clock::JstDateTime;
     use crate::domain::entity::{HoneyBottle, HoneyBottleProductSnapshot, PurchaseInfo};
     use crate::domain::id::{HoneyBottleId, ObservationId, ProductId, UserId, VariantId};
-    use crate::domain::values::{BottleMemoBody, HoneyProductName, SerialNumber};
+    use crate::domain::values::{BottleMemoBody, HoneyProductName, SerialNumber, SingleLineText};
 
     fn active_bottle(owner: UserId, now: JstDateTime) -> HoneyBottle {
         let bottle_id: HoneyBottleId = HoneyBottleId::new(1).unwrap();
-        let snapshot: HoneyBottleProductSnapshot = HoneyBottleProductSnapshot {
-            honey_bottle_id: bottle_id,
-            name_jp: HoneyProductName::from_input("百花蜜").unwrap(),
-            name_en: None,
-            beekeeper_name_jp: None,
-            beekeeper_name_en: None,
-            honey_type: None,
-            origin_country: None,
-            origin_region: None,
-            origin_city: None,
-            flower_ids: Vec::new(),
-            variant_label: None,
-            harvest_year: None,
-            volume_grams: None,
-            product_note: None,
-            variant_note: None,
-            updated_at: now,
-        };
+        let snapshot: HoneyBottleProductSnapshot = HoneyBottleProductSnapshot::new(
+            bottle_id,
+            HoneyProductName::from_input("百花蜜").unwrap(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            now,
+        );
         HoneyBottle::new_active(
             bottle_id,
             owner,
@@ -168,7 +194,7 @@ mod tests {
         .unwrap()
     }
 
-    /// 全属性・memo が空の観察を EMPTY_OBSERVATION で拒否し、メモのみ観察を許可すること
+    /// 全属性・memo が空の観察を EMPTY_OBSERVATION で拒否し、メモのみおよび正規化済み tags 観察を許可すること
     #[test]
     fn rejects_empty_observation_and_allows_memo_only_observation() {
         let now: JstDateTime = JstDateTime::from_ymd_hms_millis(2026, 12, 12, 10, 0, 0, 0).unwrap();
@@ -186,8 +212,12 @@ mod tests {
         .expect_err("empty observation must fail");
         assert_eq!(empty_err.code, "EMPTY_OBSERVATION");
 
+        // 空白のみの tags 入力は SingleLineText 構築段階で拒否され、空観察すり抜けを防ぐ。
+        assert!(SingleLineText::from_input("tags", "   ").is_err());
+
         let memo_only: ObservationAttributes = ObservationAttributes {
             memo: Some(BottleMemoBody::from_input("紅茶によく合う").unwrap()),
+            tags: Some(SingleLineText::from_input("tags", "  か\u{3099}タグ  ").unwrap()),
             ..ObservationAttributes::default()
         };
         let obs: HoneyObservation = HoneyObservation::new_for_bottle(
@@ -199,7 +229,11 @@ mod tests {
             now,
         )
         .expect("memo-only observation allowed");
-        assert_eq!(obs.honey_bottle_id, bottle.id);
+        assert_eq!(obs.honey_bottle_id(), bottle.id());
+        assert_eq!(
+            obs.attributes().tags.as_ref().map(SingleLineText::as_str),
+            Some("がタグ")
+        );
     }
 
     /// Archived 状態のボトルへの観察追加を ARCHIVED_BOTTLE_IMMUTABLE で拒否すること

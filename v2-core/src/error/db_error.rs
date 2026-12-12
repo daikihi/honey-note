@@ -102,10 +102,22 @@ pub struct DbOperationError {
     pub message: String,
 }
 
+/// DB 読込・デコード失敗の具体的な原因種別（行不在とデコード失敗を文字列解析なしで区別する）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DbReadErrorKind {
+    RowNotFound,
+    Decode,
+    ColumnNotFound,
+    ColumnIndexOutOfBounds,
+    Other,
+}
+
 /// DB 行読込・デコードエラー（カラム欠落・型デコード不能・期待行不在等）。
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[error("db read error: {message}")]
+#[error("db read error ({kind:?}): {message}")]
 pub struct DbReadError {
+    pub kind: DbReadErrorKind,
     pub message: String,
 }
 

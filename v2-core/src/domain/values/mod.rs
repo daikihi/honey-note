@@ -17,6 +17,7 @@ pub mod positive_grams;
 pub mod purchase_date;
 pub mod purchase_place;
 pub mod serial_number;
+pub mod single_line_text;
 pub mod sweetness_intensity;
 pub mod text;
 pub mod user_management_number;
@@ -36,6 +37,7 @@ pub use positive_grams::PositiveGrams;
 pub use purchase_date::PurchaseDate;
 pub use purchase_place::{PurchasePlace, PURCHASE_PLACE_MAX_SCALARS};
 pub use serial_number::SerialNumber;
+pub use single_line_text::{SingleLineText, SINGLE_LINE_TEXT_MAX_SCALARS};
 pub use sweetness_intensity::SweetnessIntensity;
 pub use text::{
     normalize_multiline_text, normalize_single_line_text, validate_persisted_multiline_text,

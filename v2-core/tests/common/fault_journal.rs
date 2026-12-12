@@ -4,6 +4,8 @@
 //! - SQLite や Repository をモックせず、Journal 境界のみ差し替えて
 //!   書込失敗・`sync_all` 失敗・途中切断（partial write）・64 MiB ローテーション境界を
 //!   決定的にシミュレートする。
+//! - 完全なレコード（`records`）と部分書込の断片（`partial_fragments`）を分離し、
+//!   耐久確定レコード件数（`synced_record_count`）には完全なレコードのみ計上する。
 
 #![allow(dead_code)]
 
@@ -22,7 +24,7 @@ pub enum JournalFault {
     FailWriteOnCall(usize),
     /// N 回目（1 始まり）の `sync` を `SyncFailed` で失敗させる。
     FailSyncOnCall(usize),
-    /// N 回目（1 始まり）の `append_record` で先頭 `keep_bytes` バイトのみ書き込んだ上で
+    /// N 回目（1 始まり）の `append_record` で先頭 `keep_bytes` バイトのみ断片として記録した上で
     /// `WriteFailed` を返し、書込途中のクラッシュ／末尾破損を再現する。
     PartialWriteOnCall { call: usize, keep_bytes: usize },
 }
@@ -31,7 +33,10 @@ pub enum JournalFault {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SimulatedSegment {
     pub name: String,
+    /// 完全に書き込まれたレコード一覧。
     pub records: Vec<Vec<u8>>,
+    /// 部分書込（障害再現用）で生じた不完全なバイト断片一覧（`synced_record_count` には含めない）。
+    pub partial_fragments: Vec<Vec<u8>>,
     pub total_bytes: u64,
 }
 
@@ -71,6 +76,7 @@ impl FaultJournalSink {
                 active: SimulatedSegment {
                     name: format_open_segment(1),
                     records: Vec::new(),
+                    partial_fragments: Vec::new(),
                     total_bytes: 0,
                 },
                 finalized: Vec::new(),
@@ -100,7 +106,7 @@ impl FaultJournalSink {
         guard.sync_calls
     }
 
-    /// `sync()` により耐久確定済みとなったレコード件数を返す。
+    /// `sync()` により耐久確定済みとなった完全レコード件数を返す（部分書込断片は含まない）。
     pub fn synced_record_count(&self) -> usize {
         let guard: MutexGuard<'_, InnerState> =
             self.inner.lock().expect("FaultJournalSink mutex poisoned");
@@ -149,7 +155,7 @@ impl JournalSink for FaultJournalSink {
                 let kept: usize = keep_bytes.min(payload_utf8_json.len());
                 state
                     .active
-                    .records
+                    .partial_fragments
                     .push(payload_utf8_json[..kept].to_vec());
                 state.active.total_bytes += kept as u64;
                 return Err(JournalError::new(
@@ -175,6 +181,7 @@ impl JournalSink for FaultJournalSink {
             let finished: SimulatedSegment = SimulatedSegment {
                 name: format_finalized_segment(state.segment_index),
                 records: std::mem::take(&mut state.active.records),
+                partial_fragments: std::mem::take(&mut state.active.partial_fragments),
                 total_bytes: state.active.total_bytes,
             };
             state.finalized.push(finished);
@@ -183,6 +190,7 @@ impl JournalSink for FaultJournalSink {
             state.active = SimulatedSegment {
                 name: format_open_segment(state.segment_index),
                 records: Vec::new(),
+                partial_fragments: Vec::new(),
                 total_bytes: 0,
             };
             rotated = true;

@@ -18,7 +18,7 @@ pub use dao_conversion::DaoConversionError;
 pub use data_integrity::DataIntegrityError;
 pub use db_error::{
     extract_sqlite_code, DbConstraintError, DbConstraintKind, DbOperationError, DbReadError,
-    SqliteErrorCode,
+    DbReadErrorKind, SqliteErrorCode,
 };
 pub use domain_validation::DomainValidationError;
 pub use error_code::ErrorCode;

@@ -9,14 +9,18 @@
 
 use crate::error::DataIntegrityError;
 use chrono::{
-    DateTime, Duration, FixedOffset, NaiveDate, NaiveDateTime, SecondsFormat, TimeZone, Timelike,
-    Utc,
+    DateTime, Datelike, Duration, FixedOffset, NaiveDate, NaiveDateTime, SecondsFormat, TimeZone,
+    Timelike, Utc,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 
 /// 日本標準時（JST / `+09:00`）の UTC オフセット秒数。
 pub const JST_OFFSET_SECONDS: i32 = 9 * 3600;
+/// RFC3339 4 桁年表記で許容する最小年。
+pub const JST_YEAR_MIN: i32 = 0;
+/// RFC3339 4 桁年表記で許容する最大年。
+pub const JST_YEAR_MAX: i32 = 9999;
 
 /// 固定 `+09:00` の `FixedOffset` を返す。
 pub fn jst_offset() -> FixedOffset {
@@ -30,14 +34,17 @@ pub struct JstDateTime(DateTime<FixedOffset>);
 impl JstDateTime {
     /// `DateTime<Utc>` を JST（`+09:00`）へ変換し、ミリ秒未満を切り捨てて `JstDateTime` を生成する。
     ///
-    /// メモリ上の等価性と正規ミリ秒 RFC3339 文字列ラウンドトリップの一致を保証する。
-    pub fn from_utc(utc: DateTime<Utc>) -> Self {
+    /// JST 変換後の年が RFC3339 4 桁範囲（`0..=9999`）外となる場合は `None` を返す。
+    pub fn from_utc(utc: DateTime<Utc>) -> Option<Self> {
         let jst: DateTime<FixedOffset> = utc.with_timezone(&jst_offset());
-        Self(truncate_to_millis(jst))
+        if !(JST_YEAR_MIN..=JST_YEAR_MAX).contains(&jst.year()) {
+            return None;
+        }
+        Some(Self(truncate_to_millis(jst)))
     }
 
-    /// 年月日時分秒・ミリ秒（`0..1000`）から明示的に `JstDateTime` を構築する。
-    /// 無効な日付・時刻の場合は `None` を返す。
+    /// 年月日時分秒・ミリ秒（年 `0..=9999`・ミリ秒 `0..1000`）から明示的に `JstDateTime` を構築する。
+    /// 範囲外・無効な日付・時刻の場合は `None` を返す。
     #[allow(clippy::too_many_arguments)]
     pub fn from_ymd_hms_millis(
         year: i32,
@@ -48,7 +55,7 @@ impl JstDateTime {
         second: u32,
         millis: u32,
     ) -> Option<Self> {
-        if millis >= 1000 {
+        if !(JST_YEAR_MIN..=JST_YEAR_MAX).contains(&year) || millis >= 1000 {
             return None;
         }
         let date: NaiveDate = NaiveDate::from_ymd_opt(year, month, day)?;
@@ -118,8 +125,12 @@ impl JstDateTime {
     }
 
     /// 指定した `Duration` だけ加算した新しい `JstDateTime` をミリ秒精度で返す。
+    /// 結果の年が `0..=9999` の範囲を超える場合は `None` を返す。
     pub fn checked_add_duration(self, delta: Duration) -> Option<Self> {
         let shifted: DateTime<FixedOffset> = self.0.checked_add_signed(delta)?;
+        if !(JST_YEAR_MIN..=JST_YEAR_MAX).contains(&shifted.year()) {
+            return None;
+        }
         Some(Self(truncate_to_millis(shifted)))
     }
 }
@@ -166,7 +177,7 @@ mod tests {
             .expect("valid utc");
         let utc: DateTime<Utc> = utc_base + Duration::nanoseconds(123_987_654);
 
-        let jst: JstDateTime = JstDateTime::from_utc(utc);
+        let jst: JstDateTime = JstDateTime::from_utc(utc).expect("within 0..=9999");
         assert_eq!(
             jst.as_datetime().offset().local_minus_utc(),
             JST_OFFSET_SECONDS
@@ -241,5 +252,36 @@ mod tests {
             JstDateTime::from_ymd_hms_millis(2026, 12, 11, 20, 30, 0, 100).expect("valid later");
         assert!(earlier < later);
         assert!(earlier.to_rfc3339_millis() < later.to_rfc3339_millis());
+    }
+
+    /// 年 0..=9999 の境界内は往復でき、範囲外（-1 / 10000 / 9999年からの加算・UTC変換超過）を拒否すること
+    #[test]
+    fn enforces_four_digit_year_bounds_across_all_constructors() {
+        let min_dt: JstDateTime =
+            JstDateTime::from_ymd_hms_millis(0, 1, 1, 0, 0, 0, 0).expect("year 0 valid");
+        assert_eq!(
+            JstDateTime::from_db_str(&min_dt.to_rfc3339_millis(), "t", "ts").expect("parse year 0"),
+            min_dt
+        );
+
+        let max_dt: JstDateTime =
+            JstDateTime::from_ymd_hms_millis(9999, 12, 31, 23, 59, 59, 999).expect("year 9999");
+        assert_eq!(
+            JstDateTime::from_db_str(&max_dt.to_rfc3339_millis(), "t", "ts")
+                .expect("parse year 9999"),
+            max_dt
+        );
+
+        assert!(JstDateTime::from_ymd_hms_millis(-1, 12, 31, 23, 59, 59, 0).is_none());
+        assert!(JstDateTime::from_ymd_hms_millis(10_000, 1, 1, 0, 0, 0, 0).is_none());
+        assert!(max_dt.checked_add_duration(Duration::milliseconds(1)).is_none());
+        assert!(min_dt.checked_add_duration(Duration::milliseconds(-1)).is_none());
+
+        // UTC 9999-12-31T20:00:00Z は JST では 10000-01-01T05:00:00+09:00 となるため None。
+        let utc_overflow: DateTime<Utc> = Utc
+            .with_ymd_and_hms(9999, 12, 31, 20, 0, 0)
+            .single()
+            .expect("valid utc");
+        assert!(JstDateTime::from_utc(utc_overflow).is_none());
     }
 }

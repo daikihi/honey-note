@@ -736,3 +736,238 @@ async fn user_display_name_enforces_1_to_50_char_check_constraint() {
         other => panic!("expected DbConstraint(Check), got {other:?}"),
     }
 }
+
+/// [Major #1] ボトルの (variant_id, product_id, owner_user_id) 複合 FK が商品・バリエーション・所有者の不一致を拒否すること
+#[tokio::test]
+async fn verify_bottle_composite_fk_rejects_mismatched_product_variant_or_owner() {
+    let db: TestDb = TestDb::new().await;
+    let ts: &str = "2026-12-12T12:35:00.000+09:00";
+
+    let u1: i64 = sqlx::query_scalar(
+        "INSERT INTO users (username, email_hash, password_hash, created_at, updated_at) \
+         VALUES ('fk_u1', 'fk_e1', 'fk_p1', ?, ?) RETURNING id",
+    )
+    .bind(ts)
+    .bind(ts)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+
+    let u2: i64 = sqlx::query_scalar(
+        "INSERT INTO users (username, email_hash, password_hash, created_at, updated_at) \
+         VALUES ('fk_u2', 'fk_e2', 'fk_p2', ?, ?) RETURNING id",
+    )
+    .bind(ts)
+    .bind(ts)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+
+    let p1: i64 = sqlx::query_scalar(
+        "INSERT INTO honey_products (owner_user_id, name_jp, created_at, updated_at) \
+         VALUES (?, 'U1商品', ?, ?) RETURNING id",
+    )
+    .bind(u1)
+    .bind(ts)
+    .bind(ts)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+
+    let p2: i64 = sqlx::query_scalar(
+        "INSERT INTO honey_products (owner_user_id, name_jp, created_at, updated_at) \
+         VALUES (?, 'U2商品', ?, ?) RETURNING id",
+    )
+    .bind(u2)
+    .bind(ts)
+    .bind(ts)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+
+    // Variant 作成時も別ユーザー所有の商品への紐づけは複合 FK で拒否される。
+    let cross_var_err: sqlx::Error = sqlx::query(
+        "INSERT INTO honey_product_variants (owner_user_id, product_id, created_at, updated_at) \
+         VALUES (?, ?, ?, ?)",
+    )
+    .bind(u1)
+    .bind(p2)
+    .bind(ts)
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .expect_err("variant owner must match parent product owner");
+    match CoreError::from_sqlx(cross_var_err) {
+        CoreError::DbConstraint(c) => assert_eq!(c.kind, DbConstraintKind::ForeignKey),
+        other => panic!("expected ForeignKey error, got {other:?}"),
+    }
+
+    let v2: i64 = sqlx::query_scalar(
+        "INSERT INTO honey_product_variants (owner_user_id, product_id, created_at, updated_at) \
+         VALUES (?, ?, ?, ?) RETURNING id",
+    )
+    .bind(u2)
+    .bind(p2)
+    .bind(ts)
+    .bind(ts)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+
+    // ユーザー 1 の商品 p1 とユーザー 2 の商品 p2 に属するバリエーション v2 の組み合わせを拒否。
+    let cross_bottle_err: sqlx::Error = sqlx::query(
+        "INSERT INTO honey_bottles (owner_user_id, product_id, variant_id, serial_number, created_at, updated_at) \
+         VALUES (?, ?, ?, 1, ?, ?)",
+    )
+    .bind(u1)
+    .bind(p1)
+    .bind(v2)
+    .bind(ts)
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .expect_err("mismatched (variant_id, product_id, owner_user_id) must be rejected by composite FK");
+
+    match CoreError::from_sqlx(cross_bottle_err) {
+        CoreError::DbConstraint(c) => assert_eq!(c.kind, DbConstraintKind::ForeignKey),
+        other => panic!("expected ForeignKey error, got {other:?}"),
+    }
+}
+
+/// [Major #2] ボトル連番の不変性・高水位の非減少および削除禁止・既発行連番の再登録禁止を DB レベルで強制すること
+#[tokio::test]
+async fn verify_bottle_serial_immutability_and_sequence_high_water_protection() {
+    let db: TestDb = TestDb::new().await;
+    let ts: &str = "2026-12-12T12:40:00.000+09:00";
+
+    let u1: i64 = sqlx::query_scalar(
+        "INSERT INTO users (username, email_hash, password_hash, created_at, updated_at) \
+         VALUES ('seq_u1', 'seq_e1', 'seq_p1', ?, ?) RETURNING id",
+    )
+    .bind(ts)
+    .bind(ts)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+
+    let p1: i64 = sqlx::query_scalar(
+        "INSERT INTO honey_products (owner_user_id, name_jp, created_at, updated_at) \
+         VALUES (?, '連番商品', ?, ?) RETURNING id",
+    )
+    .bind(u1)
+    .bind(ts)
+    .bind(ts)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+
+    let v1: i64 = sqlx::query_scalar(
+        "INSERT INTO honey_product_variants (owner_user_id, product_id, created_at, updated_at) \
+         VALUES (?, ?, ?, ?) RETURNING id",
+    )
+    .bind(u1)
+    .bind(p1)
+    .bind(ts)
+    .bind(ts)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+
+    // 1. 連番 1 のボトルを登録し、高水位を 1 へ進める。
+    let b1: i64 = sqlx::query_scalar(
+        "INSERT INTO honey_bottles (owner_user_id, product_id, variant_id, serial_number, created_at, updated_at) \
+         VALUES (?, ?, ?, 1, ?, ?) RETURNING id",
+    )
+    .bind(u1)
+    .bind(p1)
+    .bind(v1)
+    .bind(ts)
+    .bind(ts)
+    .fetch_one(&db.pool)
+    .await
+    .expect("insert serial 1");
+
+    sqlx::query(
+        "INSERT INTO user_bottle_sequences (user_id, last_serial, updated_at) VALUES (?, 1, ?)",
+    )
+    .bind(u1)
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .expect("record high-water mark 1");
+
+    // 2. ボトルの通常項目（purchase_place）更新は許可される。
+    sqlx::query("UPDATE honey_bottles SET purchase_place = '道の駅' WHERE id = ?")
+        .bind(b1)
+        .execute(&db.pool)
+        .await
+        .expect("updating non-immutable bottle fields must succeed");
+
+    // 3. 既存ボトルの serial_number 変更は拒否される。
+    let serial_upd_err: sqlx::Error =
+        sqlx::query("UPDATE honey_bottles SET serial_number = 2 WHERE id = ?")
+            .bind(b1)
+            .execute(&db.pool)
+            .await
+            .expect_err("mutating serial_number must be rejected");
+    assert!(serial_upd_err.to_string().contains("immutable"));
+
+    // 4. 高水位の減少および削除は拒否される。
+    let dec_err: sqlx::Error =
+        sqlx::query("UPDATE user_bottle_sequences SET last_serial = 0 WHERE user_id = ?")
+            .bind(u1)
+            .execute(&db.pool)
+            .await
+            .expect_err("decreasing last_serial must be rejected");
+    assert!(dec_err.to_string().contains("cannot decrease"));
+
+    let del_seq_err: sqlx::Error =
+        sqlx::query("DELETE FROM user_bottle_sequences WHERE user_id = ?")
+            .bind(u1)
+            .execute(&db.pool)
+            .await
+            .expect_err("deleting sequence row must be rejected");
+    assert!(del_seq_err.to_string().contains("cannot be deleted"));
+
+    // 5. ボトル 1 を削除しても、既発行の連番 1（<= last_serial）の再登録は拒否される。
+    sqlx::query("DELETE FROM honey_bottles WHERE id = ?")
+        .bind(b1)
+        .execute(&db.pool)
+        .await
+        .expect("delete bottle 1");
+
+    let reuse_err: sqlx::Error = sqlx::query(
+        "INSERT INTO honey_bottles (owner_user_id, product_id, variant_id, serial_number, created_at, updated_at) \
+         VALUES (?, ?, ?, 1, ?, ?)",
+    )
+    .bind(u1)
+    .bind(p1)
+    .bind(v1)
+    .bind(ts)
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .expect_err("reusing issued serial_number <= last_serial must be rejected");
+    assert!(reuse_err.to_string().contains("must exceed"));
+
+    // 6. 新しい連番 2（> last_serial）の登録と高水位の増加（1 -> 2）は成功する。
+    sqlx::query(
+        "INSERT INTO honey_bottles (owner_user_id, product_id, variant_id, serial_number, created_at, updated_at) \
+         VALUES (?, ?, ?, 2, ?, ?)",
+    )
+    .bind(u1)
+    .bind(p1)
+    .bind(v1)
+    .bind(ts)
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .expect("inserting new serial 2 > last_serial must succeed");
+
+    sqlx::query("UPDATE user_bottle_sequences SET last_serial = 2, updated_at = ? WHERE user_id = ?")
+        .bind(ts)
+        .bind(u1)
+        .execute(&db.pool)
+        .await
+        .expect("increasing last_serial must succeed");
+}

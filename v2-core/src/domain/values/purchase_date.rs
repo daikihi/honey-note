@@ -6,22 +6,46 @@
 //! - 未来の購入日であってもドメインエラーにはしない（UI 警告は別責務）。
 
 use crate::error::{DataIntegrityError, DomainValidationError};
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
+
+/// `YYYY-MM-DD`（10 文字）で表現可能な最小年。
+pub const PURCHASE_DATE_YEAR_MIN: i32 = 0;
+/// `YYYY-MM-DD`（10 文字）で表現可能な最大年。
+pub const PURCHASE_DATE_YEAR_MAX: i32 = 9999;
 
 /// 購入日を表す日付専用値オブジェクト（`YYYY-MM-DD`、時刻なし）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PurchaseDate(NaiveDate);
 
 impl PurchaseDate {
-    /// `NaiveDate` から `PurchaseDate` を生成する。
-    pub const fn from_naive_date(date: NaiveDate) -> Self {
-        Self(date)
+    /// `NaiveDate` から `PurchaseDate` を生成する（年が `0..=9999` の範囲外は `DomainValidationError`）。
+    pub fn from_naive_date(date: NaiveDate) -> Result<Self, DomainValidationError> {
+        let year: i32 = date.year();
+        if !(PURCHASE_DATE_YEAR_MIN..=PURCHASE_DATE_YEAR_MAX).contains(&year) {
+            return Err(DomainValidationError::new(
+                "purchased_on",
+                "YEAR_OUT_OF_RANGE",
+                format!(
+                    "purchased_on year must be in {PURCHASE_DATE_YEAR_MIN}..={PURCHASE_DATE_YEAR_MAX}, got {year}"
+                ),
+            ));
+        }
+        Ok(Self(date))
     }
 
-    /// 年月日から `PurchaseDate` を生成する（存在しない日付は `DomainValidationError`）。
+    /// 年月日から `PurchaseDate` を生成する（年が `0..=9999` 範囲外または存在しない日付は `DomainValidationError`）。
     pub fn from_ymd(year: i32, month: u32, day: u32) -> Result<Self, DomainValidationError> {
+        if !(PURCHASE_DATE_YEAR_MIN..=PURCHASE_DATE_YEAR_MAX).contains(&year) {
+            return Err(DomainValidationError::new(
+                "purchased_on",
+                "YEAR_OUT_OF_RANGE",
+                format!(
+                    "purchased_on year must be in {PURCHASE_DATE_YEAR_MIN}..={PURCHASE_DATE_YEAR_MAX}, got {year}"
+                ),
+            ));
+        }
         let date: NaiveDate = NaiveDate::from_ymd_opt(year, month, day).ok_or_else(|| {
             DomainValidationError::new(
                 "purchased_on",
@@ -152,5 +176,27 @@ mod tests {
                 "db loader must reject '{invalid}'"
             );
         }
+    }
+
+    /// from_ymd および from_naive_date が年 0..=9999 を往復許容し、10000 年・負の年を拒否すること
+    #[test]
+    fn enforces_four_digit_year_bounds_on_all_constructors() {
+        let max_date: PurchaseDate = PurchaseDate::from_ymd(9999, 12, 31).expect("9999 valid");
+        assert_eq!(max_date.to_yyyy_mm_dd(), "9999-12-31");
+        assert_eq!(
+            PurchaseDate::from_db_str(&max_date.to_yyyy_mm_dd(), "honey_bottles", "purchased_on")
+                .expect("9999 db round-trip"),
+            max_date
+        );
+
+        let naive_10000: chrono::NaiveDate =
+            chrono::NaiveDate::from_ymd_opt(10_000, 1, 1).expect("chrono allows 10000");
+        assert!(PurchaseDate::from_naive_date(naive_10000).is_err());
+        assert!(PurchaseDate::from_ymd(10_000, 1, 1).is_err());
+
+        let naive_neg: chrono::NaiveDate =
+            chrono::NaiveDate::from_ymd_opt(-1, 12, 31).expect("chrono allows -1");
+        assert!(PurchaseDate::from_naive_date(naive_neg).is_err());
+        assert!(PurchaseDate::from_ymd(-1, 12, 31).is_err());
     }
 }

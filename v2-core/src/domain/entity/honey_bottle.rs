@@ -2,7 +2,8 @@
 //!
 //! 不変条件（Invariants、設計仕様 §2.2・§2.3・§4）:
 //! - 状態は `Active`（`archived_at == None`）と `Archived`（`archived_at == Some(_)`）の 2 状態のみ。
-//! - `Archived` 状態では商品情報・購入情報・ユーザー管理番号の編集、観察追加、メモ更新を拒否する。
+//! - 集約内部フィールドはすべて非公開とし、検証付きメソッド以外からの直接書き換え（`Archived` 制約迂回等）を
+//!   コンパイル時に禁止する。
 //! - `archive` / `restore` は冪等であり、既に目標状態にある場合は `StateTransitionOutcome::Unchanged` を返し、
 //!   `archived_at` および `updated_at` を一切変更しない（CommitSeq も進めない）。
 //! - `created_at` は不変であり、`updated_at` は逆行しない（`now < self.updated_at` を拒否）。
@@ -10,10 +11,8 @@
 use crate::clock::JstDateTime;
 use crate::domain::entity::HoneyBottleProductSnapshot;
 use crate::domain::id::{HoneyBottleId, ProductId, UserId, VariantId};
-use crate::domain::values::{
-    PurchaseDate, PurchasePlace, SerialNumber, UserManagementNumber,
-};
-use crate::error::DomainValidationError;
+use crate::domain::values::{PurchaseDate, PurchasePlace, SerialNumber, UserManagementNumber};
+use crate::error::{DataIntegrityError, DomainValidationError};
 use serde::{Deserialize, Serialize};
 
 /// 物理ボトルのライフサイクル状態（2 状態のみ）。
@@ -40,20 +39,20 @@ pub struct PurchaseInfo {
     pub purchase_place: Option<PurchasePlace>,
 }
 
-/// 物理的な蜂蜜ボトル 1 本を表すエンティティ（`honey_bottles` + 1:1 `product_snapshot`）。
+/// 物理的な蜂蜜ボトル 1 本を表す集約ルート（`honey_bottles` + 1:1 `product_snapshot`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HoneyBottle {
-    pub id: HoneyBottleId,
-    pub owner_user_id: UserId,
-    pub product_id: ProductId,
-    pub variant_id: VariantId,
-    pub serial_number: SerialNumber,
-    pub user_management_number: Option<UserManagementNumber>,
-    pub purchase: PurchaseInfo,
-    pub archived_at: Option<JstDateTime>,
-    pub created_at: JstDateTime,
-    pub updated_at: JstDateTime,
-    pub product_snapshot: HoneyBottleProductSnapshot,
+    id: HoneyBottleId,
+    owner_user_id: UserId,
+    product_id: ProductId,
+    variant_id: VariantId,
+    serial_number: SerialNumber,
+    user_management_number: Option<UserManagementNumber>,
+    purchase: PurchaseInfo,
+    archived_at: Option<JstDateTime>,
+    created_at: JstDateTime,
+    updated_at: JstDateTime,
+    product_snapshot: HoneyBottleProductSnapshot,
 }
 
 impl HoneyBottle {
@@ -69,7 +68,7 @@ impl HoneyBottle {
         product_snapshot: HoneyBottleProductSnapshot,
         now: JstDateTime,
     ) -> Result<Self, DomainValidationError> {
-        if product_snapshot.honey_bottle_id != id {
+        if product_snapshot.honey_bottle_id() != id {
             return Err(DomainValidationError::new(
                 "product_snapshot",
                 "SNAPSHOT_BOTTLE_ID_MISMATCH",
@@ -88,6 +87,60 @@ impl HoneyBottle {
             archived_at: None,
             created_at: now,
             updated_at: now,
+            product_snapshot,
+        })
+    }
+
+    /// DB 保存値から不変条件（Snapshot ID 一致・時刻順序）を検証して `HoneyBottle` を復元する。
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_persisted(
+        id: HoneyBottleId,
+        owner_user_id: UserId,
+        product_id: ProductId,
+        variant_id: VariantId,
+        serial_number: SerialNumber,
+        user_management_number: Option<UserManagementNumber>,
+        purchase: PurchaseInfo,
+        archived_at: Option<JstDateTime>,
+        created_at: JstDateTime,
+        updated_at: JstDateTime,
+        product_snapshot: HoneyBottleProductSnapshot,
+    ) -> Result<Self, DataIntegrityError> {
+        if product_snapshot.honey_bottle_id() != id {
+            return Err(DataIntegrityError::new(
+                "honey_bottle_product_snapshots",
+                "honey_bottle_id",
+                "persisted snapshot honey_bottle_id does not match honey_bottles.id",
+            ));
+        }
+        if updated_at < created_at {
+            return Err(DataIntegrityError::new(
+                "honey_bottles",
+                "updated_at",
+                "persisted updated_at cannot precede created_at",
+            ));
+        }
+        if let Some(archived) = archived_at {
+            if archived < created_at || updated_at < archived {
+                return Err(DataIntegrityError::new(
+                    "honey_bottles",
+                    "archived_at",
+                    "persisted archived_at must lie within created_at..=updated_at",
+                ));
+            }
+        }
+
+        Ok(Self {
+            id,
+            owner_user_id,
+            product_id,
+            variant_id,
+            serial_number,
+            user_management_number,
+            purchase,
+            archived_at,
+            created_at,
+            updated_at,
             product_snapshot,
         })
     }
@@ -130,7 +183,10 @@ impl HoneyBottle {
     }
 
     /// ボトルを `Archived` へ遷移する（既に `Archived` の場合は無変更冪等で `updated_at` 不変）。
-    pub fn archive(&mut self, now: JstDateTime) -> Result<StateTransitionOutcome, DomainValidationError> {
+    pub fn archive(
+        &mut self,
+        now: JstDateTime,
+    ) -> Result<StateTransitionOutcome, DomainValidationError> {
         if self.status() == BottleStatus::Archived {
             return Ok(StateTransitionOutcome::Unchanged);
         }
@@ -141,7 +197,10 @@ impl HoneyBottle {
     }
 
     /// ボトルを `Active` へ復元する（既に `Active` の場合は無変更冪等で `updated_at` 不変）。
-    pub fn restore(&mut self, now: JstDateTime) -> Result<StateTransitionOutcome, DomainValidationError> {
+    pub fn restore(
+        &mut self,
+        now: JstDateTime,
+    ) -> Result<StateTransitionOutcome, DomainValidationError> {
         if self.status() == BottleStatus::Active {
             return Ok(StateTransitionOutcome::Unchanged);
         }
@@ -184,7 +243,7 @@ impl HoneyBottle {
         now: JstDateTime,
     ) -> Result<(), DomainValidationError> {
         self.ensure_editable()?;
-        if snapshot.honey_bottle_id != self.id {
+        if snapshot.honey_bottle_id() != self.id {
             return Err(DomainValidationError::new(
                 "product_snapshot",
                 "SNAPSHOT_BOTTLE_ID_MISMATCH",
@@ -192,10 +251,55 @@ impl HoneyBottle {
             ));
         }
         self.ensure_non_regressing_timestamp(now)?;
-        snapshot.updated_at = now;
+        snapshot.set_updated_at(now);
         self.product_snapshot = snapshot;
         self.updated_at = now;
         Ok(())
+    }
+
+    pub const fn id(&self) -> HoneyBottleId {
+        self.id
+    }
+
+    pub const fn owner_user_id(&self) -> UserId {
+        self.owner_user_id
+    }
+
+    pub const fn product_id(&self) -> ProductId {
+        self.product_id
+    }
+
+    pub const fn variant_id(&self) -> VariantId {
+        self.variant_id
+    }
+
+    pub const fn serial_number(&self) -> SerialNumber {
+        self.serial_number
+    }
+
+    pub fn user_management_number(&self) -> Option<&UserManagementNumber> {
+        self.user_management_number.as_ref()
+    }
+
+    pub fn purchase(&self) -> &PurchaseInfo {
+        &self.purchase
+    }
+
+    pub const fn archived_at(&self) -> Option<JstDateTime> {
+        self.archived_at
+    }
+
+    pub const fn created_at(&self) -> JstDateTime {
+        self.created_at
+    }
+
+    pub const fn updated_at(&self) -> JstDateTime {
+        self.updated_at
+    }
+
+    /// 読取専用の `HoneyBottleProductSnapshot` 参照を返す（直接書き換え不可）。
+    pub fn product_snapshot(&self) -> &HoneyBottleProductSnapshot {
+        &self.product_snapshot
     }
 
     fn ensure_non_regressing_timestamp(&self, now: JstDateTime) -> Result<(), DomainValidationError> {
@@ -222,24 +326,24 @@ mod tests {
 
     fn sample_bottle(now: JstDateTime) -> HoneyBottle {
         let bottle_id: HoneyBottleId = HoneyBottleId::new(1).expect("bottle id");
-        let snapshot: HoneyBottleProductSnapshot = HoneyBottleProductSnapshot {
-            honey_bottle_id: bottle_id,
-            name_jp: HoneyProductName::from_input("アカシア蜂蜜").expect("name"),
-            name_en: None,
-            beekeeper_name_jp: None,
-            beekeeper_name_en: None,
-            honey_type: None,
-            origin_country: None,
-            origin_region: None,
-            origin_city: None,
-            flower_ids: Vec::new(),
-            variant_label: None,
-            harvest_year: None,
-            volume_grams: None,
-            product_note: None,
-            variant_note: None,
-            updated_at: now,
-        };
+        let snapshot: HoneyBottleProductSnapshot = HoneyBottleProductSnapshot::new(
+            bottle_id,
+            HoneyProductName::from_input("アカシア蜂蜜").expect("name"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            now,
+        );
         HoneyBottle::new_active(
             bottle_id,
             UserId::new(42).expect("user"),
@@ -270,7 +374,7 @@ mod tests {
             bottle.restore(t1).expect("idempotent restore"),
             StateTransitionOutcome::Unchanged
         );
-        assert_eq!(bottle.updated_at, t0);
+        assert_eq!(bottle.updated_at(), t0);
 
         // Active -> Archived
         assert_eq!(
@@ -278,16 +382,16 @@ mod tests {
             StateTransitionOutcome::Changed
         );
         assert_eq!(bottle.status(), BottleStatus::Archived);
-        assert_eq!(bottle.archived_at, Some(t1));
-        assert_eq!(bottle.updated_at, t1);
+        assert_eq!(bottle.archived_at(), Some(t1));
+        assert_eq!(bottle.updated_at(), t1);
 
         // Archived に対する再 Archive は無変更冪等（archived_at・updated_at 不変）。
         assert_eq!(
             bottle.archive(t2).expect("idempotent archive"),
             StateTransitionOutcome::Unchanged
         );
-        assert_eq!(bottle.archived_at, Some(t1));
-        assert_eq!(bottle.updated_at, t1);
+        assert_eq!(bottle.archived_at(), Some(t1));
+        assert_eq!(bottle.updated_at(), t1);
 
         // Archived 中の編集はすべて拒否。
         let mgmt: UserManagementNumber = UserManagementNumber::from_input("M-01").unwrap();
@@ -295,6 +399,19 @@ mod tests {
             bottle
                 .update_user_management_number(Some(mgmt.clone()), t2)
                 .expect_err("archived edit must fail")
+                .code,
+            "ARCHIVED_BOTTLE_IMMUTABLE"
+        );
+        let edited_snapshot: HoneyBottleProductSnapshot = bottle
+            .product_snapshot()
+            .with_name_and_flowers(
+                HoneyProductName::from_input("改名試行").unwrap(),
+                Vec::new(),
+            );
+        assert_eq!(
+            bottle
+                .update_product_snapshot(edited_snapshot, t2)
+                .expect_err("archived snapshot update must fail")
                 .code,
             "ARCHIVED_BOTTLE_IMMUTABLE"
         );
@@ -314,15 +431,15 @@ mod tests {
             StateTransitionOutcome::Changed
         );
         assert_eq!(bottle.status(), BottleStatus::Active);
-        assert_eq!(bottle.archived_at, None);
-        assert_eq!(bottle.updated_at, t2);
+        assert_eq!(bottle.archived_at(), None);
+        assert_eq!(bottle.updated_at(), t2);
 
         // Restore 後は編集可能。
         bottle
             .update_user_management_number(Some(mgmt), t3)
             .expect("editable after restore");
-        assert_eq!(bottle.updated_at, t3);
-        assert_eq!(bottle.created_at, t0);
+        assert_eq!(bottle.updated_at(), t3);
+        assert_eq!(bottle.created_at(), t0);
     }
 
     /// updated_at が現在値より過去へ逆行する更新を TIMESTAMP_REGRESSION で拒否すること

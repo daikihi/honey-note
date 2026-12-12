@@ -2,23 +2,23 @@
 //!
 //! 不変条件（Invariants、設計仕様 §2.1・§2.3）:
 //! - 本文（`body`）は空でない正規化済み複数行テキスト（`BottleMemoBody`）。
-//! - `Archived` 状態のボトルに対するメモ作成・更新は拒否する。
+//! - フィールドは非公開とし、`Archived` 状態のボトルに対するメモ作成・更新および時刻逆行を拒否する。
 
 use crate::clock::JstDateTime;
 use crate::domain::entity::HoneyBottle;
 use crate::domain::id::{BottleMemoId, HoneyBottleId, UserId};
 use crate::domain::values::BottleMemoBody;
-use crate::error::DomainValidationError;
+use crate::error::{DataIntegrityError, DomainValidationError};
 
 /// `honey_bottle_memos` に対応するボトルメモエンティティ。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HoneyBottleMemo {
-    pub id: BottleMemoId,
-    pub honey_bottle_id: HoneyBottleId,
-    pub owner_user_id: UserId,
-    pub body: BottleMemoBody,
-    pub created_at: JstDateTime,
-    pub updated_at: JstDateTime,
+    id: BottleMemoId,
+    honey_bottle_id: HoneyBottleId,
+    owner_user_id: UserId,
+    body: BottleMemoBody,
+    created_at: JstDateTime,
+    updated_at: JstDateTime,
 }
 
 impl HoneyBottleMemo {
@@ -35,11 +35,37 @@ impl HoneyBottleMemo {
 
         Ok(Self {
             id,
-            honey_bottle_id: bottle.id,
+            honey_bottle_id: bottle.id(),
             owner_user_id: actor,
             body,
             created_at: now,
             updated_at: now,
+        })
+    }
+
+    /// DB 保存値から `updated_at >= created_at` を検証して `HoneyBottleMemo` を復元する。
+    pub fn from_persisted(
+        id: BottleMemoId,
+        honey_bottle_id: HoneyBottleId,
+        owner_user_id: UserId,
+        body: BottleMemoBody,
+        created_at: JstDateTime,
+        updated_at: JstDateTime,
+    ) -> Result<Self, DataIntegrityError> {
+        if updated_at < created_at {
+            return Err(DataIntegrityError::new(
+                "honey_bottle_memos",
+                "updated_at",
+                "persisted updated_at cannot precede created_at",
+            ));
+        }
+        Ok(Self {
+            id,
+            honey_bottle_id,
+            owner_user_id,
+            body,
+            created_at,
+            updated_at,
         })
     }
 
@@ -51,7 +77,7 @@ impl HoneyBottleMemo {
         body: BottleMemoBody,
         now: JstDateTime,
     ) -> Result<(), DomainValidationError> {
-        if bottle.id != self.honey_bottle_id {
+        if bottle.id() != self.honey_bottle_id {
             return Err(DomainValidationError::new(
                 "honey_bottle_id",
                 "MEMO_BOTTLE_ID_MISMATCH",
@@ -72,6 +98,30 @@ impl HoneyBottleMemo {
         self.updated_at = now;
         Ok(())
     }
+
+    pub const fn id(&self) -> BottleMemoId {
+        self.id
+    }
+
+    pub const fn honey_bottle_id(&self) -> HoneyBottleId {
+        self.honey_bottle_id
+    }
+
+    pub const fn owner_user_id(&self) -> UserId {
+        self.owner_user_id
+    }
+
+    pub fn body(&self) -> &BottleMemoBody {
+        &self.body
+    }
+
+    pub const fn created_at(&self) -> JstDateTime {
+        self.created_at
+    }
+
+    pub const fn updated_at(&self) -> JstDateTime {
+        self.updated_at
+    }
 }
 
 #[cfg(test)]
@@ -89,24 +139,24 @@ mod tests {
         let t1: JstDateTime = JstDateTime::from_ymd_hms_millis(2026, 12, 12, 11, 0, 0, 0).unwrap();
         let owner: UserId = UserId::new(1).unwrap();
         let bottle_id: HoneyBottleId = HoneyBottleId::new(1).unwrap();
-        let snapshot: HoneyBottleProductSnapshot = HoneyBottleProductSnapshot {
-            honey_bottle_id: bottle_id,
-            name_jp: HoneyProductName::from_input("レンゲ蜂蜜").unwrap(),
-            name_en: None,
-            beekeeper_name_jp: None,
-            beekeeper_name_en: None,
-            honey_type: None,
-            origin_country: None,
-            origin_region: None,
-            origin_city: None,
-            flower_ids: Vec::new(),
-            variant_label: None,
-            harvest_year: None,
-            volume_grams: None,
-            product_note: None,
-            variant_note: None,
-            updated_at: t0,
-        };
+        let snapshot: HoneyBottleProductSnapshot = HoneyBottleProductSnapshot::new(
+            bottle_id,
+            HoneyProductName::from_input("レンゲ蜂蜜").unwrap(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            t0,
+        );
         let mut bottle: HoneyBottle = HoneyBottle::new_active(
             bottle_id,
             owner,
@@ -135,7 +185,7 @@ mod tests {
             t1,
         )
         .expect("update memo while active");
-        assert_eq!(memo.body.as_str(), "半分消費");
+        assert_eq!(memo.body().as_str(), "半分消費");
 
         bottle.archive(t1).unwrap();
         assert_eq!(

@@ -8,7 +8,7 @@
 use crate::error::{DataIntegrityError, DomainValidationError};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
-use uuid::{Uuid, Version};
+use uuid::{Uuid, Variant, Version};
 
 /// DB トランザクション試行の一意識別子（UUID v4）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -20,13 +20,13 @@ impl TransactionId {
         Self(Uuid::new_v4())
     }
 
-    /// 既存の `Uuid` から `TransactionId` を構築する（UUID v4 以外は `DomainValidationError`）。
+    /// 既存の `Uuid` から `TransactionId` を構築する（RFC4122 UUID v4 以外は `DomainValidationError`）。
     pub fn from_uuid(raw: Uuid) -> Result<Self, DomainValidationError> {
-        if raw.get_version() != Some(Version::Random) {
+        if raw.get_version() != Some(Version::Random) || raw.get_variant() != Variant::RFC4122 {
             return Err(DomainValidationError::new(
                 "transaction_id",
                 "INVALID_UUID_V4",
-                "transaction_id must be a UUID v4",
+                "transaction_id must be an RFC4122 UUID v4",
             ));
         }
         Ok(Self(raw))
@@ -48,11 +48,13 @@ impl TransactionId {
                 format!("invalid UUID string: {e}"),
             )
         })?;
-        if parsed.get_version() != Some(Version::Random) {
+        if parsed.get_version() != Some(Version::Random)
+            || parsed.get_variant() != Variant::RFC4122
+        {
             return Err(DataIntegrityError::new(
                 source_location,
                 field,
-                "persisted transaction_id must be UUID v4",
+                "persisted transaction_id must be RFC4122 UUID v4",
             ));
         }
         let canonical: String = parsed.hyphenated().to_string();
@@ -115,11 +117,21 @@ mod tests {
         assert_eq!(parsed, tx_id);
     }
 
-    /// UUID v4 以外・大文字混入・前後空白混入の DB 値を自動修復せず拒否すること
+    /// UUID v4 以外・NCS variant・大文字混入・前後空白混入の DB 値を自動修復せず拒否し、RFC4122 v4 を受理すること
     #[test]
     fn rejects_non_v4_and_uppercase_or_untrimmed_db_uuid() {
         let nil_uuid: Uuid = Uuid::nil();
         assert!(TransactionId::from_uuid(nil_uuid).is_err());
+
+        let ncs_str: &str = "00000000-0000-4000-0000-000000000000";
+        let ncs_uuid: Uuid = Uuid::parse_str(ncs_str).expect("parse ncs");
+        assert!(TransactionId::from_uuid(ncs_uuid).is_err());
+        assert!(TransactionId::from_db_str(ncs_str, "db_transactions", "transaction_id").is_err());
+
+        let rfc_str: &str = "00000000-0000-4000-8000-000000000000";
+        let rfc_uuid: Uuid = Uuid::parse_str(rfc_str).expect("parse rfc");
+        assert!(TransactionId::from_uuid(rfc_uuid).is_ok());
+        assert!(TransactionId::from_db_str(rfc_str, "db_transactions", "transaction_id").is_ok());
 
         let tx_id: TransactionId = TransactionId::new_v4();
         let upper: String = tx_id.to_hyphenated_lower().to_ascii_uppercase();

@@ -20,7 +20,7 @@
 CREATE TRIGGER audit_users_insert
 AFTER INSERT ON users
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -44,7 +44,7 @@ END;
 CREATE TRIGGER audit_users_update
 AFTER UPDATE ON users
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -77,7 +77,7 @@ END;
 CREATE TRIGGER audit_users_delete
 AFTER DELETE ON users
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -105,7 +105,7 @@ END;
 CREATE TRIGGER audit_beekeepers_insert
 AFTER INSERT ON beekeepers
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -132,7 +132,7 @@ END;
 CREATE TRIGGER audit_beekeepers_update
 AFTER UPDATE ON beekeepers
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -171,7 +171,7 @@ END;
 CREATE TRIGGER audit_beekeepers_delete
 AFTER DELETE ON beekeepers
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -202,7 +202,7 @@ END;
 CREATE TRIGGER audit_flowers_insert
 AFTER INSERT ON flowers
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -229,7 +229,7 @@ END;
 CREATE TRIGGER audit_flowers_update
 AFTER UPDATE ON flowers
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -268,7 +268,7 @@ END;
 CREATE TRIGGER audit_flowers_delete
 AFTER DELETE ON flowers
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -299,7 +299,7 @@ END;
 CREATE TRIGGER audit_flower_aliases_insert
 AFTER INSERT ON flower_aliases
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -318,7 +318,7 @@ END;
 CREATE TRIGGER audit_flower_aliases_update
 AFTER UPDATE ON flower_aliases
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -341,7 +341,7 @@ END;
 CREATE TRIGGER audit_flower_aliases_delete
 AFTER DELETE ON flower_aliases
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -364,7 +364,7 @@ END;
 CREATE TRIGGER audit_flower_colors_insert
 AFTER INSERT ON flower_colors
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -383,7 +383,7 @@ END;
 CREATE TRIGGER audit_flower_colors_update
 AFTER UPDATE ON flower_colors
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -406,7 +406,7 @@ END;
 CREATE TRIGGER audit_flower_colors_delete
 AFTER DELETE ON flower_colors
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -429,7 +429,7 @@ END;
 CREATE TRIGGER audit_flower_origin_regions_insert
 AFTER INSERT ON flower_origin_regions
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -448,7 +448,7 @@ END;
 CREATE TRIGGER audit_flower_origin_regions_update
 AFTER UPDATE ON flower_origin_regions
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -471,7 +471,7 @@ END;
 CREATE TRIGGER audit_flower_origin_regions_delete
 AFTER DELETE ON flower_origin_regions
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -494,7 +494,7 @@ END;
 CREATE TRIGGER audit_flower_bloom_months_insert
 AFTER INSERT ON flower_bloom_months
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -513,7 +513,7 @@ END;
 CREATE TRIGGER audit_flower_bloom_months_update
 AFTER UPDATE ON flower_bloom_months
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -536,7 +536,7 @@ END;
 CREATE TRIGGER audit_flower_bloom_months_delete
 AFTER DELETE ON flower_bloom_months
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -559,7 +559,7 @@ END;
 CREATE TRIGGER audit_honey_products_insert
 AFTER INSERT ON honey_products
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -587,7 +587,7 @@ END;
 CREATE TRIGGER audit_honey_products_update
 AFTER UPDATE ON honey_products
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -628,7 +628,7 @@ END;
 CREATE TRIGGER audit_honey_products_delete
 AFTER DELETE ON honey_products
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -660,7 +660,7 @@ END;
 CREATE TRIGGER audit_honey_product_flowers_insert
 AFTER INSERT ON honey_product_flowers
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -678,7 +678,7 @@ END;
 CREATE TRIGGER audit_honey_product_flowers_update
 AFTER UPDATE ON honey_product_flowers
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -699,7 +699,7 @@ END;
 CREATE TRIGGER audit_honey_product_flowers_delete
 AFTER DELETE ON honey_product_flowers
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -721,7 +721,7 @@ END;
 CREATE TRIGGER audit_honey_product_variants_insert
 AFTER INSERT ON honey_product_variants
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -746,7 +746,7 @@ END;
 CREATE TRIGGER audit_honey_product_variants_update
 AFTER UPDATE ON honey_product_variants
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -781,7 +781,7 @@ END;
 CREATE TRIGGER audit_honey_product_variants_delete
 AFTER DELETE ON honey_product_variants
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -810,7 +810,7 @@ END;
 CREATE TRIGGER audit_honey_bottles_insert
 AFTER INSERT ON honey_bottles
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -837,7 +837,7 @@ END;
 CREATE TRIGGER audit_honey_bottles_update
 AFTER UPDATE ON honey_bottles
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -876,7 +876,7 @@ END;
 CREATE TRIGGER audit_honey_bottles_delete
 AFTER DELETE ON honey_bottles
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -907,7 +907,7 @@ END;
 CREATE TRIGGER audit_honey_bottle_product_snapshots_insert
 AFTER INSERT ON honey_bottle_product_snapshots
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -938,7 +938,7 @@ END;
 CREATE TRIGGER audit_honey_bottle_product_snapshots_update
 AFTER UPDATE ON honey_bottle_product_snapshots
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -985,7 +985,7 @@ END;
 CREATE TRIGGER audit_honey_bottle_product_snapshots_delete
 AFTER DELETE ON honey_bottle_product_snapshots
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -1020,7 +1020,7 @@ END;
 CREATE TRIGGER audit_honey_bottle_flowers_insert
 AFTER INSERT ON honey_bottle_flowers
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -1038,7 +1038,7 @@ END;
 CREATE TRIGGER audit_honey_bottle_flowers_update
 AFTER UPDATE ON honey_bottle_flowers
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -1059,7 +1059,7 @@ END;
 CREATE TRIGGER audit_honey_bottle_flowers_delete
 AFTER DELETE ON honey_bottle_flowers
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -1081,7 +1081,7 @@ END;
 CREATE TRIGGER audit_honey_observations_insert
 AFTER INSERT ON honey_observations
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -1119,7 +1119,7 @@ END;
 CREATE TRIGGER audit_honey_observations_update
 AFTER UPDATE ON honey_observations
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -1180,7 +1180,7 @@ END;
 CREATE TRIGGER audit_honey_observations_delete
 AFTER DELETE ON honey_observations
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -1222,7 +1222,7 @@ END;
 CREATE TRIGGER audit_honey_bottle_memos_insert
 AFTER INSERT ON honey_bottle_memos
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -1244,7 +1244,7 @@ END;
 CREATE TRIGGER audit_honey_bottle_memos_update
 AFTER UPDATE ON honey_bottle_memos
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -1273,7 +1273,7 @@ END;
 CREATE TRIGGER audit_honey_bottle_memos_delete
 AFTER DELETE ON honey_bottle_memos
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -1299,7 +1299,7 @@ END;
 CREATE TRIGGER audit_user_bottle_sequences_insert
 AFTER INSERT ON user_bottle_sequences
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -1318,7 +1318,7 @@ END;
 CREATE TRIGGER audit_user_bottle_sequences_update
 AFTER UPDATE ON user_bottle_sequences
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -1341,7 +1341,7 @@ END;
 CREATE TRIGGER audit_user_bottle_sequences_delete
 AFTER DELETE ON user_bottle_sequences
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -1364,7 +1364,7 @@ END;
 CREATE TRIGGER audit_db_transactions_insert
 AFTER INSERT ON db_transactions
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -1386,7 +1386,7 @@ END;
 CREATE TRIGGER audit_db_transactions_update
 AFTER UPDATE ON db_transactions
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -1415,7 +1415,7 @@ END;
 CREATE TRIGGER audit_db_transactions_delete
 AFTER DELETE ON db_transactions
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -1441,7 +1441,7 @@ END;
 CREATE TRIGGER audit_idempotency_keys_insert
 AFTER INSERT ON idempotency_keys
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -1465,7 +1465,7 @@ END;
 CREATE TRIGGER audit_idempotency_keys_update
 AFTER UPDATE ON idempotency_keys
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (
@@ -1498,7 +1498,7 @@ END;
 CREATE TRIGGER audit_idempotency_keys_delete
 AFTER DELETE ON idempotency_keys
 FOR EACH ROW
-WHEN (SELECT replay_mode FROM tx_runtime_context WHERE id = 1) = 0
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
 BEGIN
     INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json)
     VALUES (

@@ -12,11 +12,16 @@ mod common;
 
 use common::TestDb;
 use serde_json::{Map, Value};
+use sqlx::pool::PoolConnection;
 use sqlx::sqlite::SqliteRow;
-use sqlx::{Row, SqlitePool};
+use sqlx::{Row, Sqlite, SqlitePool};
 use std::collections::{BTreeSet, HashMap};
 use v2_core::error::{CoreError, DbConstraintKind, SqliteErrorCode};
-use v2_core::persistence::{inspect_pragmas, SqlitePragmaSnapshot};
+use v2_core::persistence::{
+    apply_v2_migrations, connect_pool, inspect_pragmas, SqlitePragmaSnapshot, V2SqliteConfig,
+};
+use std::time::Duration;
+use tempfile::TempDir;
 
 /// INSERT / UPDATE / DELETE 監査トリガーの設置が必須となる 18 業務・永続化テーブル。
 const AUDITED_TABLES: &[&str] = &[
@@ -64,28 +69,29 @@ async fn verify_sqlite_pragmas_wal_full_fk_and_busy_timeout() {
     assert_eq!(pragmas.busy_timeout_ms, 5_000);
 }
 
-/// [T-01] 全テーブルが STRICT 定義であり、型不一致（3091 STRICT / 20 MISMATCH）を DbConstraintError(DatatypeMismatch) として拒否すること
+/// [T-01] 全テーブルが PRAGMA table_list 上で strict = 1 であり、型不一致（3091 / 20）を拒否すること
 #[tokio::test]
 async fn verify_all_tables_are_strict_and_reject_type_mismatch() {
     let db: TestDb = TestDb::new().await;
 
-    // 1. sqlite_master 上のすべての v2 テーブル DDL に STRICT が含まれることを確認する。
+    // 1. PRAGMA table_list の strict 列で実属性を直接検証する（DDL 文字列検索の誤通過を防止）。
     let rows: Vec<SqliteRow> = sqlx::query(
-        "SELECT name, sql FROM sqlite_master \
-         WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name != '_sqlx_migrations' \
+        "SELECT name, strict FROM pragma_table_list \
+         WHERE schema = 'main' AND type = 'table' \
+           AND name NOT LIKE 'sqlite_%' AND name != '_sqlx_migrations' \
          ORDER BY name",
     )
     .fetch_all(&db.pool)
     .await
-    .expect("list tables");
+    .expect("list tables via pragma_table_list");
 
     assert_eq!(rows.len(), AUDITED_TABLES.len() + EXCLUDED_TABLES.len());
     for row in rows {
         let name: String = row.get("name");
-        let sql: String = row.get("sql");
-        assert!(
-            sql.to_ascii_uppercase().contains("STRICT"),
-            "table '{name}' must be defined as STRICT"
+        let strict: i64 = row.get("strict");
+        assert_eq!(
+            strict, 1,
+            "table '{name}' must have SQLite STRICT attribute (strict = 1)"
         );
     }
 
@@ -428,6 +434,178 @@ async fn detect_unclassified_new_table_in_schema_audit_check() {
     );
 }
 
+/// [T-02 自己検証] 仮想生成列（GENERATED COLUMN）の追加も PRAGMA table_xinfo で確実に乖離検知すること
+#[tokio::test]
+async fn detect_generated_column_drift_via_table_xinfo() {
+    let db: TestDb = TestDb::new().await;
+
+    sqlx::query(
+        "ALTER TABLE honey_bottles ADD COLUMN computed_serial INTEGER GENERATED ALWAYS AS (serial_number + 1) VIRTUAL",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("add generated column");
+
+    let errors: Vec<String> = verify_audit_triggers_match_schema(&db.pool)
+        .await
+        .expect_err("generated column drift MUST fail trigger verification via table_xinfo");
+
+    let joined: String = errors.join("\n");
+    assert!(
+        joined.contains("computed_serial"),
+        "error must flag generated column 'computed_serial': {joined}"
+    );
+}
+
+/// [T-02 自己検証] 監査条件の反転（= 1）、UPDATE OF 列限定、および対象外テーブルの別名監査トリガーを確実に検知すること
+#[tokio::test]
+async fn detect_inverted_replay_mode_update_of_and_excluded_table_audit_trigger() {
+    let db: TestDb = TestDb::new().await;
+
+    // 同一接続上で DDL（DROP TRIGGER -> CREATE TRIGGER）を連続実行し、
+    // プール内別接続の古い SQLite スキーマキャッシュ（trigHash）参照を防ぐ。
+    {
+        let mut conn: PoolConnection<Sqlite> = db.pool.acquire().await.unwrap();
+
+        // 1. 監査条件を = 1 に反転したトリガーへ差し替える。
+        sqlx::query("DROP TRIGGER audit_flower_aliases_update")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "CREATE TRIGGER audit_flower_aliases_update \
+             AFTER UPDATE OF flower_id ON flower_aliases \
+             FOR EACH ROW \
+             WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 1 \
+             BEGIN \
+                 INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json) \
+                 VALUES ('flower_aliases', 'UPDATE', json_object('id', NEW.id), \
+                         json_object('id', OLD.id, 'flower_id', OLD.flower_id, 'alias', OLD.alias), \
+                         json_object('id', NEW.id, 'flower_id', NEW.flower_id, 'alias', NEW.alias)); \
+             END;",
+        )
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+
+        // 2. 対象外テーブル（prefectures）に別名で tx_change_buffer へ書くトリガーを追加する。
+        sqlx::raw_sql(
+            "CREATE TRIGGER sneaky_pref_logger \
+             AFTER UPDATE ON prefectures \
+             FOR EACH ROW \
+             BEGIN \
+                 INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json) \
+                 VALUES ('prefectures', 'UPDATE', json_object('id', NEW.id), NULL, NULL); \
+             END;",
+        )
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    }
+
+    let errors: Vec<String> = verify_audit_triggers_match_schema(&db.pool)
+        .await
+        .expect_err("inverted condition, UPDATE OF, and excluded audit trigger MUST all fail");
+
+    let joined: String = errors.join("\n");
+    assert!(
+        joined.contains("UPDATE OF") || joined.contains("expected event header"),
+        "must detect UPDATE OF column restriction: {joined}"
+    );
+    assert!(
+        joined.contains("replay_mode") && joined.contains("audit_flower_aliases_update"),
+        "must detect inverted replay_mode condition: {joined}"
+    );
+    assert!(
+        joined.contains("sneaky_pref_logger"),
+        "must detect arbitrarily named audit trigger on excluded table: {joined}"
+    );
+}
+
+/// [T-02 動的検証] tx_runtime_context の制御行削除がガードで拒否され、仮に欠落してもフェイルセーフで監査記録が継続すること
+#[tokio::test]
+async fn verify_tx_runtime_context_row_deletion_is_blocked_and_audit_fails_safe() {
+    let db: TestDb = TestDb::new().await;
+    let ts: &str = "2026-12-12T12:30:00.000+09:00";
+
+    // 1. 通常運用では guard_tx_runtime_context_no_delete により制御行削除自体が拒否される。
+    let del_err: sqlx::Error = sqlx::query("DELETE FROM tx_runtime_context WHERE id = 1")
+        .execute(&db.pool)
+        .await
+        .expect_err("deleting tx_runtime_context control row must be blocked");
+    assert!(del_err.to_string().contains("cannot be deleted"));
+
+    // 2. 二重防御検証: 仮にガードを外して制御行が欠落しても、COALESCE(..., 0) = 0 により監査記録は継続する。
+    sqlx::query("DROP TRIGGER guard_tx_runtime_context_no_delete")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM tx_runtime_context WHERE id = 1")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    sqlx::query(
+        "INSERT INTO users (username, email_hash, password_hash, created_at, updated_at) \
+         VALUES ('failsafe_user', 'fs_e', 'fs_p', ?, ?)",
+    )
+    .bind(ts)
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .expect("insert user when context row missing");
+
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tx_change_buffer")
+        .fetch_one(&db.pool)
+        .await
+        .expect("count buffer");
+    assert_eq!(
+        count, 1,
+        "missing tx_runtime_context row must fail safe and keep recording audit changes"
+    );
+}
+
+/// マイグレーション実行中の書込ロック競合（SQLITE_BUSY）で SQLite コード 5 と is_busy が保持されること
+#[tokio::test]
+async fn verify_migration_lock_contention_preserves_sqlite_busy_code() {
+    let temp_dir: TempDir = TempDir::new().expect("temp dir");
+    let db_path = temp_dir.path().join("migration_busy.db");
+
+    // 接続 1 で BEGIN IMMEDIATE により書込ロックを保持する。
+    let lock_cfg: V2SqliteConfig = V2SqliteConfig::new(&db_path)
+        .with_max_connections(1)
+        .with_busy_timeout(Duration::from_millis(50));
+    let lock_pool: SqlitePool = connect_pool(&lock_cfg).await.expect("lock pool");
+    let mut lock_conn = lock_pool.acquire().await.expect("acquire lock conn");
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *lock_conn)
+        .await
+        .expect("begin immediate lock");
+
+    // 接続 2 でマイグレーション実行 -> SQLITE_BUSY (code=5, is_busy=true) が保持されること。
+    let mig_cfg: V2SqliteConfig = V2SqliteConfig::new(&db_path)
+        .with_max_connections(1)
+        .with_busy_timeout(Duration::from_millis(50));
+    let mig_pool: SqlitePool = connect_pool(&mig_cfg).await.expect("mig pool");
+    let err: CoreError = apply_v2_migrations(&mig_pool)
+        .await
+        .expect_err("migration under active write lock must fail with SQLITE_BUSY");
+
+    match err {
+        CoreError::DbOperation(op) => {
+            assert!(op.is_busy, "expected is_busy=true, got {op:?}");
+            let code: SqliteErrorCode = op.sqlite_code.expect("SQLite code must be preserved");
+            assert_eq!(code.primary_code, SqliteErrorCode::SQLITE_BUSY);
+        }
+        other => panic!("expected DbOperation(BUSY), got {other:?}"),
+    }
+
+    sqlx::query("ROLLBACK")
+        .execute(&mut *lock_conn)
+        .await
+        .expect("release lock");
+}
+
 // =============================================================================
 // 監査トリガーの動的捕捉・replay_mode 抑制テスト
 // =============================================================================
@@ -724,16 +902,14 @@ async fn verify_audit_triggers_match_schema(pool: &SqlitePool) -> Result<(), Vec
         triggers_by_name.insert(name, (tbl_name, sql));
     }
 
-    // 3. 対象外テーブルに誤って監査トリガーが付いていないことを検証する。
-    for excluded in &excluded_set {
-        let suffixes: [&str; 3] = ["insert", "update", "delete"];
-        for suffix in suffixes {
-            let trig: String = format!("audit_{excluded}_{suffix}");
-            if triggers_by_name.contains_key(&trig) {
-                errors.push(format!(
-                    "excluded table '{excluded}' unexpectedly has audit trigger '{trig}'"
-                ));
-            }
+    // 3. 対象外テーブルに tx_change_buffer へ書き込むトリガーが（名前を問わず）付いていないことを検証する。
+    for (trig_name, (tbl_name, sql)) in &triggers_by_name {
+        if excluded_set.contains(tbl_name.as_str())
+            && sql.to_ascii_lowercase().contains("tx_change_buffer")
+        {
+            errors.push(format!(
+                "excluded table '{tbl_name}' unexpectedly has audit trigger '{trig_name}' writing to tx_change_buffer"
+            ));
         }
     }
 
@@ -798,9 +974,33 @@ fn verify_single_trigger(
         ));
     }
 
-    if !sql.contains("replay_mode") {
+    let normalized_sql: String = normalize_whitespace(sql);
+    let upper_sql: String = normalized_sql.to_ascii_uppercase();
+
+    // 発火イベント種別および UPDATE OF による列限定がないことを検証する。
+    let expected_event_header: String = match op {
+        "insert" => format!("AFTER INSERT ON {}", table.to_ascii_uppercase()),
+        "update" => format!("AFTER UPDATE ON {}", table.to_ascii_uppercase()),
+        "delete" => format!("AFTER DELETE ON {}", table.to_ascii_uppercase()),
+        _ => unreachable!(),
+    };
+    if !upper_sql.contains(&expected_event_header) {
         errors.push(format!(
-            "trigger '{trig_name}' is missing tx_runtime_context.replay_mode guard"
+            "trigger '{trig_name}' does not match expected event header '{expected_event_header}'"
+        ));
+    }
+    if op == "update" && upper_sql.contains("AFTER UPDATE OF ") {
+        errors.push(format!(
+            "trigger '{trig_name}' must not restrict columns with UPDATE OF"
+        ));
+    }
+
+    // 監査条件式（replay_mode = 1 のみ抑制・制御行欠落時はフェイルセーフで監査継続）を厳密照合する。
+    let expected_when: &str =
+        "WHEN COALESCE((SELECT REPLAY_MODE FROM TX_RUNTIME_CONTEXT WHERE ID = 1), 0) = 0";
+    if !upper_sql.contains(expected_when) {
+        errors.push(format!(
+            "trigger '{trig_name}' does not match required replay_mode audit guard '{expected_when}'"
         ));
     }
 
@@ -972,11 +1172,12 @@ async fn fetch_table_columns_and_pks(
     pool: &SqlitePool,
     table: &str,
 ) -> (BTreeSet<String>, BTreeSet<String>) {
-    let query: String = format!("PRAGMA table_info(\"{table}\")");
+    // PRAGMA table_xinfo は通常列に加えて生成列（VIRTUAL/STORED）も返すため、生成列の監査漏れも検知できる。
+    let query: String = format!("PRAGMA table_xinfo(\"{table}\")");
     let rows: Vec<SqliteRow> = sqlx::query(&query)
         .fetch_all(pool)
         .await
-        .expect("pragma table_info");
+        .expect("pragma table_xinfo");
 
     let mut all_columns: BTreeSet<String> = BTreeSet::new();
     let mut pk_columns: BTreeSet<String> = BTreeSet::new();
@@ -991,6 +1192,10 @@ async fn fetch_table_columns_and_pks(
     }
 
     (all_columns, pk_columns)
+}
+
+fn normalize_whitespace(sql: &str) -> String {
+    sql.split_whitespace().collect::<Vec<&str>>().join(" ")
 }
 
 fn assert_json_object_keys_equal(value: &Value, expected_columns: &BTreeSet<String>) {

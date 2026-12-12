@@ -11,7 +11,7 @@ pub struct SystemJstClock;
 impl Clock for SystemJstClock {
     fn now(&self) -> JstDateTime {
         let utc_now: DateTime<Utc> = Utc::now();
-        JstDateTime::from_utc(utc_now)
+        JstDateTime::from_utc(utc_now).expect("system clock must be within 0..=9999 JST")
     }
 }
 

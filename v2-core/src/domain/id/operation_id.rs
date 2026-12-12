@@ -7,7 +7,7 @@
 use crate::error::{DataIntegrityError, DomainValidationError};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
-use uuid::{Uuid, Version};
+use uuid::{Uuid, Variant, Version};
 
 /// `db_transactions.operation_id` およびログ追跡用の業務操作識別子（UUID v4）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -19,13 +19,13 @@ impl OperationId {
         Self(Uuid::new_v4())
     }
 
-    /// 既存の `Uuid` から `OperationId` を構築する（UUID v4 以外は `DomainValidationError`）。
+    /// 既存の `Uuid` から `OperationId` を構築する（RFC4122 UUID v4 以外は `DomainValidationError`）。
     pub fn from_uuid(raw: Uuid) -> Result<Self, DomainValidationError> {
-        if raw.get_version() != Some(Version::Random) {
+        if raw.get_version() != Some(Version::Random) || raw.get_variant() != Variant::RFC4122 {
             return Err(DomainValidationError::new(
                 "operation_id",
                 "INVALID_UUID_V4",
-                "operation_id must be a UUID v4",
+                "operation_id must be an RFC4122 UUID v4",
             ));
         }
         Ok(Self(raw))
@@ -47,11 +47,13 @@ impl OperationId {
                 format!("invalid UUID string: {e}"),
             )
         })?;
-        if parsed.get_version() != Some(Version::Random) {
+        if parsed.get_version() != Some(Version::Random)
+            || parsed.get_variant() != Variant::RFC4122
+        {
             return Err(DataIntegrityError::new(
                 source_location,
                 field,
-                "persisted operation_id must be UUID v4",
+                "persisted operation_id must be RFC4122 UUID v4",
             ));
         }
         let canonical: String = parsed.hyphenated().to_string();
@@ -102,7 +104,7 @@ mod tests {
     use super::OperationId;
     use uuid::Uuid;
 
-    /// OperationId が UUID v4 のみを受理し、小文字ハイフン区切りで DB Round-trip すること
+    /// OperationId が RFC4122 UUID v4 のみを受理し、NCS variant や nil UUID を拒否すること
     #[test]
     fn generates_and_validates_operation_id_v4() {
         let op_id: OperationId = OperationId::new_v4();
@@ -111,5 +113,17 @@ mod tests {
             OperationId::from_db_str(&text, "db_transactions", "operation_id").expect("valid v4");
         assert_eq!(parsed, op_id);
         assert!(OperationId::from_uuid(Uuid::nil()).is_err());
+
+        // NCS variant（version nibble は 4 だが RFC4122 ではない）を両経路で拒否。
+        let ncs_str: &str = "00000000-0000-4000-0000-000000000000";
+        let ncs_uuid: Uuid = Uuid::parse_str(ncs_str).expect("parse ncs");
+        assert!(OperationId::from_uuid(ncs_uuid).is_err());
+        assert!(OperationId::from_db_str(ncs_str, "db_transactions", "operation_id").is_err());
+
+        // 対照: RFC4122 variant の固定 v4 UUID は両経路で受理。
+        let rfc_str: &str = "00000000-0000-4000-8000-000000000000";
+        let rfc_uuid: Uuid = Uuid::parse_str(rfc_str).expect("parse rfc");
+        assert!(OperationId::from_uuid(rfc_uuid).is_ok());
+        assert!(OperationId::from_db_str(rfc_str, "db_transactions", "operation_id").is_ok());
     }
 }
