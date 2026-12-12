@@ -607,3 +607,132 @@ async fn user_management_number_enforces_per_user_case_sensitive_uniqueness_and_
     .await
     .expect("same management number for different user must succeed");
 }
+
+/// 同一ユーザー内の養蜂場名（beekeepers.name_jp）重複を UNIQUE 制約で拒否し、別ユーザー同名は許容すること
+#[tokio::test]
+async fn beekeeper_name_enforces_per_user_uniqueness_and_allows_other_users() {
+    let db: TestDb = TestDb::new().await;
+    let ts: &str = "2026-12-12T12:25:00.000+09:00";
+
+    let u1: i64 = sqlx::query_scalar(
+        "INSERT INTO users (username, email_hash, password_hash, created_at, updated_at) \
+         VALUES ('bk_u1', 'bk_e1', 'bk_p1', ?, ?) RETURNING id",
+    )
+    .bind(ts)
+    .bind(ts)
+    .fetch_one(&db.pool)
+    .await
+    .expect("insert u1");
+
+    let u2: i64 = sqlx::query_scalar(
+        "INSERT INTO users (username, email_hash, password_hash, created_at, updated_at) \
+         VALUES ('bk_u2', 'bk_e2', 'bk_p2', ?, ?) RETURNING id",
+    )
+    .bind(ts)
+    .bind(ts)
+    .fetch_one(&db.pool)
+    .await
+    .expect("insert u2");
+
+    sqlx::query(
+        "INSERT INTO beekeepers (owner_user_id, name_jp, created_at, updated_at) \
+         VALUES (?, '山田養蜂場', ?, ?)",
+    )
+    .bind(u1)
+    .bind(ts)
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .expect("first beekeeper for u1");
+
+    // 同一ユーザーでの同名登録は UNIQUE 制約違反。
+    let dup_err: sqlx::Error = sqlx::query(
+        "INSERT INTO beekeepers (owner_user_id, name_jp, created_at, updated_at) \
+         VALUES (?, '山田養蜂場', ?, ?)",
+    )
+    .bind(u1)
+    .bind(ts)
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .expect_err("duplicate beekeeper name for same user must fail");
+
+    match CoreError::from_sqlx(dup_err) {
+        CoreError::DbConstraint(c) => assert_eq!(c.kind, DbConstraintKind::Unique),
+        other => panic!("expected DbConstraint(Unique), got {other:?}"),
+    }
+
+    // 別ユーザーであれば同名養蜂場を登録可能。
+    sqlx::query(
+        "INSERT INTO beekeepers (owner_user_id, name_jp, created_at, updated_at) \
+         VALUES (?, '山田養蜂場', ?, ?)",
+    )
+    .bind(u2)
+    .bind(ts)
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .expect("same beekeeper name for different user must succeed");
+}
+
+/// users.display_name が NULL・1〜50 文字を許容し、空文字および 51 文字以上を CHECK 制約で拒否すること
+#[tokio::test]
+async fn user_display_name_enforces_1_to_50_char_check_constraint() {
+    let db: TestDb = TestDb::new().await;
+    let ts: &str = "2026-12-12T12:25:00.000+09:00";
+
+    // NULL および 50 文字ちょうどは許容。
+    let fifty_chars: String = "あ".repeat(50);
+    sqlx::query(
+        "INSERT INTO users (username, email_hash, password_hash, display_name, created_at, updated_at) \
+         VALUES ('dn_ok_null', 'dn_e1', 'dn_p1', NULL, ?, ?)",
+    )
+    .bind(ts)
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .expect("NULL display_name must succeed");
+
+    sqlx::query(
+        "INSERT INTO users (username, email_hash, password_hash, display_name, created_at, updated_at) \
+         VALUES ('dn_ok_50', 'dn_e2', 'dn_p2', ?, ?, ?)",
+    )
+    .bind(&fifty_chars)
+    .bind(ts)
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .expect("50-char display_name must succeed");
+
+    // 空文字は CHECK 違反。
+    let empty_err: sqlx::Error = sqlx::query(
+        "INSERT INTO users (username, email_hash, password_hash, display_name, created_at, updated_at) \
+         VALUES ('dn_empty', 'dn_e3', 'dn_p3', '', ?, ?)",
+    )
+    .bind(ts)
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .expect_err("empty display_name must fail CHECK");
+    match CoreError::from_sqlx(empty_err) {
+        CoreError::DbConstraint(c) => assert_eq!(c.kind, DbConstraintKind::Check),
+        other => panic!("expected DbConstraint(Check), got {other:?}"),
+    }
+
+    // 51 文字は CHECK 違反。
+    let fifty_one_chars: String = "あ".repeat(51);
+    let over_err: sqlx::Error = sqlx::query(
+        "INSERT INTO users (username, email_hash, password_hash, display_name, created_at, updated_at) \
+         VALUES ('dn_over_51', 'dn_e4', 'dn_p4', ?, ?, ?)",
+    )
+    .bind(&fifty_one_chars)
+    .bind(ts)
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .expect_err("51-char display_name must fail CHECK");
+    match CoreError::from_sqlx(over_err) {
+        CoreError::DbConstraint(c) => assert_eq!(c.kind, DbConstraintKind::Check),
+        other => panic!("expected DbConstraint(Check), got {other:?}"),
+    }
+}

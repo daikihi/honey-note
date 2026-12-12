@@ -20,7 +20,7 @@ CREATE TABLE users (
     username TEXT NOT NULL UNIQUE CHECK (length(username) >= 1),
     email_hash TEXT NOT NULL UNIQUE CHECK (length(email_hash) >= 1),
     password_hash TEXT NOT NULL CHECK (length(password_hash) >= 1),
-    display_name TEXT NULL,
+    display_name TEXT NULL CHECK (display_name IS NULL OR length(display_name) BETWEEN 1 AND 50),
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     terminated_at TEXT NULL
@@ -48,7 +48,8 @@ CREATE TABLE beekeepers (
     website_url TEXT NULL,
     note TEXT NULL,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    UNIQUE (owner_user_id, name_jp)
 ) STRICT;
 
 -- ユーザー所有の蜜源花マスター。
