@@ -37,6 +37,7 @@ impl DaoConversionError {
 mod tests {
     use super::DaoConversionError;
 
+    /// DaoConversionError が整数オーバーフロー時のフィールド・変換先型情報を保持すること
     #[test]
     fn captures_integer_overflow_metadata() {
         let err: DaoConversionError =

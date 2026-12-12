@@ -52,6 +52,7 @@ impl JournalError {
 mod tests {
     use super::{JournalError, JournalErrorKind};
 
+    /// JournalError がセグメント名・バイトオフセット・障害種別を保持すること
     #[test]
     fn preserves_segment_and_offset_metadata() {
         let err: JournalError = JournalError::new(

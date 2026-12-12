@@ -122,6 +122,7 @@ mod tests {
     use super::{DbConstraintKind, SqliteErrorCode};
     use sqlx::error::ErrorKind;
 
+    /// SQLITE_CONSTRAINT_UNIQUE（2067）から基本コード 19 と拡張コード 2067 を抽出できること
     #[test]
     fn extracts_primary_and_extended_codes_for_unique_constraint() {
         let code: SqliteErrorCode = SqliteErrorCode::from_code_str("2067").expect("parse 2067");
@@ -131,6 +132,7 @@ mod tests {
         assert!(!code.is_busy());
     }
 
+    /// FK・CHECK・NOT NULL・BUSY・STRICT 型違反（3091）・MISMATCH（20）の各コードを正しく判定できること
     #[test]
     fn extracts_primary_and_extended_codes_for_fk_check_notnull_busy_and_mismatch() {
         let fk: SqliteErrorCode = SqliteErrorCode::from_code_str("787").expect("parse 787");
@@ -170,12 +172,14 @@ mod tests {
         assert!(rowid_mismatch.is_datatype_mismatch());
     }
 
+    /// 数値でないエラーコード文字列を None として扱うこと
     #[test]
     fn rejects_non_numeric_code_string() {
         assert!(SqliteErrorCode::from_code_str("SQLITE_BUSY").is_none());
         assert!(SqliteErrorCode::from_code_str("").is_none());
     }
 
+    /// sqlx の ErrorKind が適切な DbConstraintKind へ変換されること
     #[test]
     fn maps_sqlx_error_kind_to_constraint_kind() {
         assert_eq!(

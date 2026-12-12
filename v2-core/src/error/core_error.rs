@@ -136,6 +136,7 @@ mod tests {
         JournalErrorKind, TransactionError,
     };
 
+    /// CoreError の各バリアントが一意に対応する ErrorCode へ分類されること
     #[test]
     fn maps_each_core_error_variant_to_distinct_error_code() {
         let cases: [(CoreError, ErrorCode); 8] = [
@@ -197,6 +198,7 @@ mod tests {
         }
     }
 
+    /// sqlx の RowNotFound や ColumnNotFound が DbReadError へ分類されること
     #[test]
     fn classifies_sqlx_decode_and_row_not_found_as_db_read() {
         let err: CoreError = CoreError::from_sqlx(sqlx::Error::RowNotFound);

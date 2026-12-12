@@ -74,6 +74,7 @@ mod tests {
         CoreError, JournalError, JournalErrorKind, SqliteErrorCode, TransactionOutcome,
     };
 
+    /// Rollback 失敗時に元エラーと Rollback エラーの双方を消失させず保持すること
     #[test]
     fn rollback_failed_preserves_both_original_and_rollback_errors() {
         let original: CoreError = CoreError::Journal(JournalError::new(
@@ -113,6 +114,7 @@ mod tests {
         assert!(display.contains("database is locked during rollback"));
     }
 
+    /// Commit 失敗時の成否不明状態（Unknown）を正確に保持すること
     #[test]
     fn commit_failed_preserves_uncertain_outcome() {
         let err: TransactionError = TransactionError::CommitFailed {

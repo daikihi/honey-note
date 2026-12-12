@@ -59,6 +59,7 @@ mod tests {
     use super::FixedJstClock;
     use crate::clock::{Clock, JstDateTime};
 
+    /// FixedJstClock が固定時刻を返し、ミリ秒・秒単位で決定的に進められること
     #[test]
     fn fixed_jst_clock_returns_constant_time_and_advances_deterministically() {
         let t0: JstDateTime = JstDateTime::from_ymd_hms_millis(2026, 12, 11, 20, 0, 0, 0)

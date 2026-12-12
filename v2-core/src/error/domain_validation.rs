@@ -37,6 +37,7 @@ impl DomainValidationError {
 mod tests {
     use super::DomainValidationError;
 
+    /// DomainValidationError がフィールド名とルールコードを保持して整形されること
     #[test]
     fn formats_domain_validation_error_with_field_and_code() {
         let err: DomainValidationError =

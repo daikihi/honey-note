@@ -9,6 +9,7 @@ use v2_core::clock::{Clock, FixedJstClock};
 use v2_core::error::{JournalError, JournalErrorKind};
 use v2_core::logging::journal::{JournalSink, JournalWriteReceipt};
 
+/// 固定 JST クロックヘルパーが既知の初期時刻を返し、決定的に時刻を進められること
 #[test]
 fn fake_clock_helper_starts_at_known_jst_timestamp_and_steps() {
     let clock: Arc<FixedJstClock> = default_test_clock();
@@ -23,6 +24,7 @@ fn fake_clock_helper_starts_at_known_jst_timestamp_and_steps() {
     );
 }
 
+/// FaultJournalSink が書き込み失敗を注入した際、ペイロードを記録せず WriteFailed を返すこと
 #[test]
 fn fault_journal_injects_write_failure_without_recording_payload() {
     let sink: FaultJournalSink = FaultJournalSink::new();
@@ -37,6 +39,7 @@ fn fault_journal_injects_write_failure_without_recording_payload() {
     assert!(sink.active_segment().records.is_empty());
 }
 
+/// FaultJournalSink が追記後の sync_all 失敗を注入し、未同期状態として SyncFailed を返すこと
 #[test]
 fn fault_journal_injects_sync_failure_after_append() {
     let sink: FaultJournalSink = FaultJournalSink::new();
@@ -52,6 +55,7 @@ fn fault_journal_injects_sync_failure_after_append() {
     assert_eq!(sink.synced_record_count(), 0);
 }
 
+/// FaultJournalSink が書き込み途中の部分書き込み（末尾破損）をシミュレートできること
 #[test]
 fn fault_journal_simulates_partial_write_truncated_tail() {
     let sink: FaultJournalSink = FaultJournalSink::new();
@@ -71,6 +75,7 @@ fn fault_journal_simulates_partial_write_truncated_tail() {
     assert_eq!(active.total_bytes, 7);
 }
 
+/// FaultJournalSink が閾値超過時にレコードを分割せず .open -> .jsonl へローテーションすること
 #[test]
 fn fault_journal_rotates_segment_without_splitting_records() {
     // 64 MiB ローテーション境界の判定ロジックを小さい閾値で決定的に検証する。

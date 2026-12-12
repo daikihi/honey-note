@@ -157,6 +157,7 @@ mod tests {
     use crate::error::DataIntegrityError;
     use chrono::{DateTime, Duration, TimeZone, Utc};
 
+    /// UTC 時刻をミリ秒精度の JST（+09:00）へ切り捨て変換できること
     #[test]
     fn converts_utc_to_jst_with_millisecond_precision() {
         let utc_base: DateTime<Utc> = Utc
@@ -173,6 +174,7 @@ mod tests {
         assert_eq!(jst.to_rfc3339_millis(), "2026-12-11T20:30:45.123+09:00");
     }
 
+    /// 正規ミリ秒 JST 文字列および JSON で欠損なく Round-trip すること
     #[test]
     fn round_trips_canonical_jst_string_and_json() {
         let dt: JstDateTime = JstDateTime::from_ymd_hms_millis(2026, 12, 11, 0, 30, 0, 450)
@@ -190,6 +192,7 @@ mod tests {
         assert_eq!(from_json, dt);
     }
 
+    /// +09:00 以外のオフセット（Z・+00:00・+08:00 等）を暗黙変換せず DataIntegrityError で拒否すること
     #[test]
     fn rejects_non_jst_offsets_without_silent_conversion() {
         let invalid_cases: [&str; 5] = [
@@ -208,6 +211,7 @@ mod tests {
         }
     }
 
+    /// 前後空白やミリ秒固定でない非正規フォーマットを DB 読込時に拒否すること
     #[test]
     fn rejects_whitespace_and_non_millisecond_formats_from_db() {
         let invalid_cases: [&str; 7] = [
@@ -228,6 +232,7 @@ mod tests {
         }
     }
 
+    /// ミリ秒固定の RFC3339 文字列の辞書順が時系列順と一致すること
     #[test]
     fn lexicographical_order_matches_chronological_order() {
         let earlier: JstDateTime =

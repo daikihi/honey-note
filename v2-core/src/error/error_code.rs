@@ -58,6 +58,7 @@ mod tests {
     use super::ErrorCode;
     use std::collections::HashSet;
 
+    /// 全 ErrorCode バリアントが重複のない安定文字列コードと JSON 表現を持つこと
     #[test]
     fn all_error_codes_have_unique_stable_strings() {
         let all: [ErrorCode; 9] = [

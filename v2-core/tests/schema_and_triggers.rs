@@ -52,6 +52,7 @@ const EXCLUDED_TABLES: &[&str] = &[
 // T-01: SQLite PRAGMA・STRICT・外部キー・都道府県テーブル・禁止構文の検証
 // =============================================================================
 
+/// [T-01] SQLite 接続時に journal_mode=WAL・synchronous=FULL・foreign_keys=ON・busy_timeout=5000 が有効になること
 #[tokio::test]
 async fn verify_sqlite_pragmas_wal_full_fk_and_busy_timeout() {
     let db: TestDb = TestDb::new().await;
@@ -63,6 +64,7 @@ async fn verify_sqlite_pragmas_wal_full_fk_and_busy_timeout() {
     assert_eq!(pragmas.busy_timeout_ms, 5_000);
 }
 
+/// [T-01] 全テーブルが STRICT 定義であり、型不一致（3091 STRICT / 20 MISMATCH）を DbConstraintError(DatatypeMismatch) として拒否すること
 #[tokio::test]
 async fn verify_all_tables_are_strict_and_reject_type_mismatch() {
     let db: TestDb = TestDb::new().await;
@@ -145,6 +147,7 @@ async fn verify_all_tables_are_strict_and_reject_type_mismatch() {
     }
 }
 
+/// [T-01] 存在しない親 ID を参照する挿入が外部キー制約違反（ForeignKey）として拒否されること
 #[tokio::test]
 async fn verify_foreign_key_enforcement_rejects_missing_parent() {
     let db: TestDb = TestDb::new().await;
@@ -168,6 +171,7 @@ async fn verify_foreign_key_enforcement_rejects_missing_parent() {
     }
 }
 
+/// [T-01] prefectures は初期 0 件・CHECK (id >= 1) 強制（上限 47 固定なし）・監査トリガー対象外であること
 #[tokio::test]
 async fn verify_prefectures_table_constraints_and_audit_exclusion() {
     let db: TestDb = TestDb::new().await;
@@ -209,6 +213,7 @@ async fn verify_prefectures_table_constraints_and_audit_exclusion() {
     );
 }
 
+/// [T-01] どの外部キーにも ON DELETE CASCADE / SET NULL が設定されていないこと
 #[tokio::test]
 async fn verify_no_foreign_key_uses_cascade_or_set_null() {
     let db: TestDb = TestDb::new().await;
@@ -245,6 +250,7 @@ async fn verify_no_foreign_key_uses_cascade_or_set_null() {
     }
 }
 
+/// [T-01] UTC の CURRENT_TIMESTAMP を使うトリガーやデフォルト値が存在しないこと
 #[tokio::test]
 async fn verify_no_utc_current_timestamp_triggers_or_defaults_exist() {
     let db: TestDb = TestDb::new().await;
@@ -268,6 +274,7 @@ async fn verify_no_utc_current_timestamp_triggers_or_defaults_exist() {
     }
 }
 
+/// [T-01] すべての観察属性と memo が NULL の空観察が CHECK 制約で拒否され、メモのみ観察は許可されること
 #[tokio::test]
 async fn verify_empty_honey_observation_is_rejected_by_check_constraint() {
     let db: TestDb = TestDb::new().await;
@@ -355,6 +362,7 @@ async fn verify_empty_honey_observation_is_rejected_by_check_constraint() {
 // T-02: PRAGMA table_info ⇔ 監査トリガー自動構造照合および乖離検知の自己検証
 // =============================================================================
 
+/// [T-02] 全 18 業務テーブルの PRAGMA table_info カラム集合と INSERT/UPDATE/DELETE 監査トリガーが完全一致すること
 #[tokio::test]
 async fn verify_all_audited_tables_match_pragma_table_info_and_triggers() {
     let db: TestDb = TestDb::new().await;
@@ -367,6 +375,7 @@ async fn verify_all_audited_tables_match_pragma_table_info_and_triggers() {
     }
 }
 
+/// [T-02 自己検証] テーブルへ 1 カラム追加してトリガー未更新にした際、照合テストが確実に失敗を検知すること
 #[tokio::test]
 async fn detect_single_column_drift_between_schema_and_audit_triggers() {
     let db: TestDb = TestDb::new().await;
@@ -398,6 +407,7 @@ async fn detect_single_column_drift_between_schema_and_audit_triggers() {
     );
 }
 
+/// [T-02 自己検証] 監査対象・対象外のどちらにも未登録の新規テーブル追加を確実に検知すること
 #[tokio::test]
 async fn detect_unclassified_new_table_in_schema_audit_check() {
     let db: TestDb = TestDb::new().await;
@@ -422,6 +432,7 @@ async fn detect_unclassified_new_table_in_schema_audit_check() {
 // 監査トリガーの動的捕捉・replay_mode 抑制テスト
 // =============================================================================
 
+/// [T-02 動的検証] 単一主キーテーブル（users）の INSERT/UPDATE/DELETE が全カラム JSON で tx_change_buffer へ捕捉されること
 #[tokio::test]
 async fn audit_triggers_capture_insert_update_delete_for_single_pk_table() {
     let db: TestDb = TestDb::new().await;
@@ -512,6 +523,7 @@ async fn audit_triggers_capture_insert_update_delete_for_single_pk_table() {
     assert!(del_after_raw.is_none());
 }
 
+/// [T-02 動的検証] 複合主キーテーブル（honey_bottle_flowers）の INSERT/DELETE が複合 record_key_json で捕捉されること
 #[tokio::test]
 async fn audit_triggers_capture_composite_primary_key_table() {
     let db: TestDb = TestDb::new().await;
@@ -631,6 +643,7 @@ async fn audit_triggers_capture_composite_primary_key_table() {
     assert!(del_after_raw.is_none());
 }
 
+/// [T-02 動的検証] tx_runtime_context.replay_mode = 1 の間は監査トリガーが発火せず tx_change_buffer に記録されないこと
 #[tokio::test]
 async fn audit_triggers_are_suppressed_when_replay_mode_is_enabled() {
     let db: TestDb = TestDb::new().await;

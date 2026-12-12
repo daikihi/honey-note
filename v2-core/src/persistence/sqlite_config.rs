@@ -162,6 +162,7 @@ mod tests {
     use super::{V2SqliteConfig, DEFAULT_BUSY_TIMEOUT_MS, DEFAULT_MAX_CONNECTIONS};
     use std::time::Duration;
 
+    /// 既定の V2SqliteConfig が仕様通りの create_if_missing・5000ms・接続数を持つこと
     #[test]
     fn default_config_uses_v2_spec_values() {
         let cfg: V2SqliteConfig = V2SqliteConfig::new("resources/db_v2/honey_note_v2.db");

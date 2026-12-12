@@ -37,6 +37,7 @@ impl DataIntegrityError {
 mod tests {
     use super::DataIntegrityError;
 
+    /// DataIntegrityError が検出箇所とフィールド情報を保持して整形されること
     #[test]
     fn formats_data_integrity_error_cleanly() {
         let err: DataIntegrityError = DataIntegrityError::new(

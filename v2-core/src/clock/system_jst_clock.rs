@@ -20,6 +20,7 @@ mod tests {
     use super::SystemJstClock;
     use crate::clock::{Clock, JstDateTime, JST_OFFSET_SECONDS};
 
+    /// SystemJstClock が常に +09:00 オフセットの JST 日時を返すこと
     #[test]
     fn system_jst_clock_always_returns_plus_09_00() {
         let clock: SystemJstClock = SystemJstClock;

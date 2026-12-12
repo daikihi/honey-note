@@ -46,6 +46,7 @@ impl fmt::Display for TransactionOutcome {
 mod tests {
     use super::TransactionOutcome;
 
+    /// TransactionOutcome の全 5 状態が snake_case で JSON Round-trip すること
     #[test]
     fn serializes_and_deserializes_all_outcomes_in_snake_case() {
         let cases: [(TransactionOutcome, &str); 5] = [
