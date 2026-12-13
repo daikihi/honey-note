@@ -558,20 +558,36 @@ async fn detect_inverted_replay_mode_update_of_and_excluded_table_audit_trigger(
 
     let joined: String = errors.join("\n");
     assert!(
-        joined.contains("UPDATE OF") || joined.contains("expected event header"),
-        "must detect UPDATE OF column restriction: {joined}"
+        errors
+            .iter()
+            .any(|err: &String| err.contains("audit_flower_aliases_update")
+                && err.contains("UPDATE OF")),
+        "must detect UPDATE OF column restriction on audit_flower_aliases_update: {joined}"
     );
     assert!(
-        joined.contains("replay_mode") && joined.contains("audit_flower_aliases_update"),
-        "must detect inverted replay_mode condition: {joined}"
+        errors
+            .iter()
+            .any(|err: &String| err.contains("audit_flower_aliases_update")
+                && err.contains("WHEN clause")
+                && err.contains("replay_mode")
+                && err.contains("= 1")),
+        "must detect inverted replay_mode (= 1) condition on audit_flower_aliases_update: {joined}"
     );
     assert!(
-        joined.contains("OR 1") && joined.contains("audit_flower_aliases_delete"),
-        "must detect extra OR 1 appended to WHEN clause: {joined}"
+        errors
+            .iter()
+            .any(|err: &String| err.contains("audit_flower_aliases_delete")
+                && err.contains("WHEN clause")
+                && err.contains("replay_mode")
+                && err.contains("= 0 OR 1")),
+        "must detect extra OR 1 appended to WHEN clause on audit_flower_aliases_delete: {joined}"
     );
     assert!(
-        joined.contains("sneaky_pref_logger"),
-        "must detect arbitrarily named audit trigger on excluded table: {joined}"
+        errors
+            .iter()
+            .any(|err: &String| err.contains("sneaky_pref_logger")
+                && err.contains("prefectures")),
+        "must detect arbitrarily named audit trigger on excluded table prefectures: {joined}"
     );
 }
 
