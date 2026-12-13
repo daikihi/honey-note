@@ -850,6 +850,16 @@ async fn verify_bottle_serial_immutability_and_sequence_high_water_protection() 
     .await
     .unwrap();
 
+    let u2: i64 = sqlx::query_scalar(
+        "INSERT INTO users (username, email_hash, password_hash, created_at, updated_at) \
+         VALUES ('seq_u2', 'seq_e2', 'seq_p2', ?, ?) RETURNING id",
+    )
+    .bind(ts)
+    .bind(ts)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+
     let p1: i64 = sqlx::query_scalar(
         "INSERT INTO honey_products (owner_user_id, name_jp, created_at, updated_at) \
          VALUES (?, '連番商品', ?, ?) RETURNING id",
@@ -912,7 +922,7 @@ async fn verify_bottle_serial_immutability_and_sequence_high_water_protection() 
             .expect_err("mutating serial_number must be rejected");
     assert!(serial_upd_err.to_string().contains("immutable"));
 
-    // 4. 高水位の減少および削除は拒否される。
+    // 4. 高水位の減少・所有者 user_id の変更・行削除はいずれも拒否される。
     let dec_err: sqlx::Error =
         sqlx::query("UPDATE user_bottle_sequences SET last_serial = 0 WHERE user_id = ?")
             .bind(u1)
@@ -920,6 +930,15 @@ async fn verify_bottle_serial_immutability_and_sequence_high_water_protection() 
             .await
             .expect_err("decreasing last_serial must be rejected");
     assert!(dec_err.to_string().contains("cannot decrease"));
+
+    let reassign_user_err: sqlx::Error =
+        sqlx::query("UPDATE user_bottle_sequences SET user_id = ? WHERE user_id = ?")
+            .bind(u2)
+            .bind(u1)
+            .execute(&db.pool)
+            .await
+            .expect_err("reassigning user_bottle_sequences.user_id must be rejected");
+    assert!(reassign_user_err.to_string().contains("cannot be modified"));
 
     let del_seq_err: sqlx::Error =
         sqlx::query("DELETE FROM user_bottle_sequences WHERE user_id = ?")

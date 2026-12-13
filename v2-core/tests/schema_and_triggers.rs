@@ -201,7 +201,7 @@ async fn verify_prefectures_table_constraints_and_audit_exclusion() {
         other => panic!("expected DbConstraint(Check), got {other:?}"),
     }
 
-    // 上限 47 に縛られず id >= 1 の正整数（例: 1 や 48）を投入でき、監査バッファも汚れない。
+    // 上限 47 に縛られず id >= 1 の正整数（例: 1 や 48）を投入・更新・削除でき、監査バッファも汚れない。
     sqlx::query(
         "INSERT INTO prefectures (id, name_jp, name_en) VALUES (1, '北海道', 'hokkaido'), (48, '将来拡張', 'future')",
     )
@@ -209,13 +209,41 @@ async fn verify_prefectures_table_constraints_and_audit_exclusion() {
     .await
     .expect("insert prefectures");
 
-    let buffer_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tx_change_buffer")
+    let buffer_count_after_insert: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tx_change_buffer")
         .fetch_one(&db.pool)
         .await
-        .expect("count tx_change_buffer");
+        .expect("count tx_change_buffer after insert");
     assert_eq!(
-        buffer_count, 0,
-        "prefectures is excluded from audit triggers and must not write to tx_change_buffer"
+        buffer_count_after_insert, 0,
+        "prefectures INSERT must not write to tx_change_buffer"
+    );
+
+    sqlx::query("UPDATE prefectures SET name_jp = '将来拡張改', name_en = 'future_v2' WHERE id = 48")
+        .execute(&db.pool)
+        .await
+        .expect("update prefectures");
+
+    let buffer_count_after_update: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tx_change_buffer")
+        .fetch_one(&db.pool)
+        .await
+        .expect("count tx_change_buffer after update");
+    assert_eq!(
+        buffer_count_after_update, 0,
+        "prefectures UPDATE must not write to tx_change_buffer"
+    );
+
+    sqlx::query("DELETE FROM prefectures WHERE id = 48")
+        .execute(&db.pool)
+        .await
+        .expect("delete prefectures");
+
+    let buffer_count_after_delete: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tx_change_buffer")
+        .fetch_one(&db.pool)
+        .await
+        .expect("count tx_change_buffer after delete");
+    assert_eq!(
+        buffer_count_after_delete, 0,
+        "prefectures DELETE must not write to tx_change_buffer"
     );
 }
 
@@ -457,7 +485,7 @@ async fn detect_generated_column_drift_via_table_xinfo() {
     );
 }
 
-/// [T-02 自己検証] 監査条件の反転（= 1）、UPDATE OF 列限定、および対象外テーブルの別名監査トリガーを確実に検知すること
+/// [T-02 自己検証] 監査条件の反転（= 1）・末尾条件追加（OR 1）・UPDATE OF 列限定・対象外テーブルの別名監査トリガーを確実に検知すること
 #[tokio::test]
 async fn detect_inverted_replay_mode_update_of_and_excluded_table_audit_trigger() {
     let db: TestDb = TestDb::new().await;
@@ -467,7 +495,7 @@ async fn detect_inverted_replay_mode_update_of_and_excluded_table_audit_trigger(
     {
         let mut conn: PoolConnection<Sqlite> = db.pool.acquire().await.unwrap();
 
-        // 1. 監査条件を = 1 に反転したトリガーへ差し替える。
+        // 1. 監査条件を = 1 に反転かつ UPDATE OF 列限定したトリガーへ差し替える。
         sqlx::query("DROP TRIGGER audit_flower_aliases_update")
             .execute(&mut *conn)
             .await
@@ -488,7 +516,28 @@ async fn detect_inverted_replay_mode_update_of_and_excluded_table_audit_trigger(
         .await
         .unwrap();
 
-        // 2. 対象外テーブル（prefectures）に別名で tx_change_buffer へ書くトリガーを追加する。
+        // 2. WHEN 条件の後ろに `OR 1` を追加したトリガーへ差し替える（部分一致では見逃される改ざん）。
+        sqlx::query("DROP TRIGGER audit_flower_aliases_delete")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "CREATE TRIGGER audit_flower_aliases_delete \
+             AFTER DELETE ON flower_aliases \
+             FOR EACH ROW \
+             WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0 OR 1 \
+             BEGIN \
+                 INSERT INTO tx_change_buffer (table_name, op, record_key_json, before_json, after_json) \
+                 VALUES ('flower_aliases', 'DELETE', json_object('id', OLD.id), \
+                         json_object('id', OLD.id, 'flower_id', OLD.flower_id, 'alias', OLD.alias), \
+                         NULL); \
+             END;",
+        )
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+
+        // 3. 対象外テーブル（prefectures）に別名で tx_change_buffer へ書くトリガーを追加する。
         sqlx::raw_sql(
             "CREATE TRIGGER sneaky_pref_logger \
              AFTER UPDATE ON prefectures \
@@ -505,7 +554,7 @@ async fn detect_inverted_replay_mode_update_of_and_excluded_table_audit_trigger(
 
     let errors: Vec<String> = verify_audit_triggers_match_schema(&db.pool)
         .await
-        .expect_err("inverted condition, UPDATE OF, and excluded audit trigger MUST all fail");
+        .expect_err("inverted condition, OR 1 suffix, UPDATE OF, and excluded audit trigger MUST all fail");
 
     let joined: String = errors.join("\n");
     assert!(
@@ -515,6 +564,10 @@ async fn detect_inverted_replay_mode_update_of_and_excluded_table_audit_trigger(
     assert!(
         joined.contains("replay_mode") && joined.contains("audit_flower_aliases_update"),
         "must detect inverted replay_mode condition: {joined}"
+    );
+    assert!(
+        joined.contains("OR 1") && joined.contains("audit_flower_aliases_delete"),
+        "must detect extra OR 1 appended to WHEN clause: {joined}"
     );
     assert!(
         joined.contains("sneaky_pref_logger"),
@@ -995,12 +1048,17 @@ fn verify_single_trigger(
         ));
     }
 
-    // 監査条件式（replay_mode = 1 のみ抑制・制御行欠落時はフェイルセーフで監査継続）を厳密照合する。
-    let expected_when: &str =
-        "WHEN COALESCE((SELECT REPLAY_MODE FROM TX_RUNTIME_CONTEXT WHERE ID = 1), 0) = 0";
-    if !upper_sql.contains(expected_when) {
+    // 監査条件式全体（FOR EACH ROW WHEN <expr> BEGIN）を切り出して完全一致で照合する。
+    // 部分一致だと `= 0 OR 1` のような条件追加を見逃すため、式全体を比較する。
+    let expected_when_expr: &str =
+        "COALESCE((SELECT REPLAY_MODE FROM TX_RUNTIME_CONTEXT WHERE ID = 1), 0) = 0";
+    let actual_when_expr: Option<&str> = upper_sql
+        .split_once("FOR EACH ROW WHEN ")
+        .and_then(|(_, after_when)| after_when.split_once(" BEGIN "))
+        .map(|(expr, _)| expr.trim());
+    if actual_when_expr != Some(expected_when_expr) {
         errors.push(format!(
-            "trigger '{trig_name}' does not match required replay_mode audit guard '{expected_when}'"
+            "trigger '{trig_name}' WHEN clause '{actual_when_expr:?}' does not exactly match required replay_mode audit guard '{expected_when_expr}'"
         ));
     }
 

@@ -204,7 +204,7 @@ mod tests {
         }
     }
 
-    /// sqlx の RowNotFound・ColumnNotFound・ColumnIndexOutOfBounds が原因種別付き DbReadError へ分類されること
+    /// sqlx の RowNotFound・ColumnNotFound・ColumnIndexOutOfBounds・Decode・ColumnDecode が原因種別付き DbReadError へ分類されること
     #[test]
     fn classifies_sqlx_decode_and_row_not_found_as_db_read() {
         let err: CoreError = CoreError::from_sqlx(sqlx::Error::RowNotFound);
@@ -228,6 +228,28 @@ mod tests {
         match idx_err {
             CoreError::DbRead(r) => assert_eq!(r.kind, DbReadErrorKind::ColumnIndexOutOfBounds),
             other => panic!("expected DbRead(ColumnIndexOutOfBounds), got {other:?}"),
+        }
+
+        let decode_err: CoreError = CoreError::from_sqlx(sqlx::Error::Decode(Box::new(
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid utf8 payload"),
+        )));
+        assert_eq!(decode_err.error_code(), ErrorCode::DbReadError);
+        match decode_err {
+            CoreError::DbRead(r) => assert_eq!(r.kind, DbReadErrorKind::Decode),
+            other => panic!("expected DbRead(Decode), got {other:?}"),
+        }
+
+        let col_decode_err: CoreError = CoreError::from_sqlx(sqlx::Error::ColumnDecode {
+            index: "0".to_string(),
+            source: Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid column value",
+            )),
+        });
+        assert_eq!(col_decode_err.error_code(), ErrorCode::DbReadError);
+        match col_decode_err {
+            CoreError::DbRead(r) => assert_eq!(r.kind, DbReadErrorKind::Decode),
+            other => panic!("expected DbRead(Decode) for ColumnDecode, got {other:?}"),
         }
     }
 }

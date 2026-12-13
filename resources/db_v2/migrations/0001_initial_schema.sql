@@ -406,6 +406,16 @@ BEGIN
     SELECT RAISE(ABORT, 'user_bottle_sequences.last_serial cannot decrease');
 END;
 
+-- ユーザー内連番高水位行の所有者（user_id）変更による高水位リセットを拒否する。
+CREATE TRIGGER guard_user_bottle_sequences_immutable_user
+BEFORE UPDATE ON user_bottle_sequences
+FOR EACH ROW
+WHEN COALESCE((SELECT replay_mode FROM tx_runtime_context WHERE id = 1), 0) = 0
+     AND NEW.user_id <> OLD.user_id
+BEGIN
+    SELECT RAISE(ABORT, 'user_bottle_sequences.user_id cannot be modified');
+END;
+
 -- ユーザー内連番高水位行の削除を拒否する。
 CREATE TRIGGER guard_user_bottle_sequences_no_delete
 BEFORE DELETE ON user_bottle_sequences
