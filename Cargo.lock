@@ -3212,8 +3212,10 @@ name = "v2-core"
 version = "2.0.0"
 dependencies = [
  "chrono",
+ "hex",
  "serde",
  "serde_json",
+ "sha2",
  "sqlx",
  "tempfile",
  "thiserror 2.0.12",
