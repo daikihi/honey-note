@@ -5,6 +5,7 @@
 
 pub mod db_change;
 pub mod manager;
+pub(crate) mod sqlite_guard;
 pub mod write_action;
 pub mod write_tx;
 

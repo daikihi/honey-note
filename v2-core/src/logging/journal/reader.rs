@@ -1,14 +1,14 @@
 //! RecoveryJournal セグメント順次リーダおよび破損レポート（`JournalReader`）。
 //!
 //! 責務:
-//! - ジャーナルディレクトリ内の全セグメント（`recovery-NNNNNN.jsonl` および `recovery-NNNNNN.open`）を
+//! - ジャーナルディレクトリ内の全セグメント（`recovery-NNNNNN.jsonl`, `.unclean`, `.open`）を
 //!   セグメント番号順に走査し、フレーム長・SHA-256・`EventEnvelope` JSON デシリアライズを完全検証する。
-//! - 破損・途中切断・重複番号を黙って読み飛ばさず、ファイル名・開始バイトオフセット・原因を
-//!   構造化した `JournalCorruption` レポートとして収集・返却する（設計仕様 §8 / §9.5）。
+//! - 破損・途中切断・重複番号・未検証隔離済み `.unclean` セグメントを黙って読み飛ばさず、
+//!   ファイル名・開始バイトオフセット・原因を構造化した `JournalCorruption` レポートとして収集・返却する。
 
 use crate::error::{JournalError, JournalErrorKind};
 use crate::logging::event::EventEnvelope;
-use crate::logging::journal::file_sink::parse_segment_filename;
+use crate::logging::journal::file_sink::{parse_segment_filename, SegmentKind};
 use crate::logging::journal::framing::{decode_next_frame, DecodedJournalFrame};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -49,7 +49,7 @@ pub struct JournalReadReport {
 }
 
 impl JournalReadReport {
-    /// 破損が 1 件もなければ `true` を返す。
+    /// 破損および未解決の `.unclean` 隔離セグメントが 1 件もなければ `true` を返す。
     pub fn is_clean(&self) -> bool {
         self.corruptions.is_empty()
     }
@@ -71,6 +71,7 @@ impl JournalReader {
     /// ディレクトリ内の全セグメントを検証し、正常レコードと破損レポートを両方返す。
     pub fn inspect_all(&self) -> Result<JournalReadReport, JournalError> {
         let mut finalized: BTreeMap<u64, (String, PathBuf)> = BTreeMap::new();
+        let mut uncleans: BTreeMap<u64, (String, PathBuf)> = BTreeMap::new();
         let mut opens: BTreeMap<u64, (String, PathBuf)> = BTreeMap::new();
         let mut corruptions: Vec<JournalCorruption> = Vec::new();
 
@@ -96,11 +97,17 @@ impl JournalReader {
             let Some(name) = name_os.to_str() else {
                 continue;
             };
-            if let Some((seq, is_open)) = parse_segment_filename(name) {
-                if is_open {
-                    opens.insert(seq, (name.to_string(), entry.path()));
-                } else {
-                    finalized.insert(seq, (name.to_string(), entry.path()));
+            if let Some((seq, kind)) = parse_segment_filename(name) {
+                match kind {
+                    SegmentKind::Open => {
+                        opens.insert(seq, (name.to_string(), entry.path()));
+                    }
+                    SegmentKind::Finalized => {
+                        finalized.insert(seq, (name.to_string(), entry.path()));
+                    }
+                    SegmentKind::Unclean => {
+                        uncleans.insert(seq, (name.to_string(), entry.path()));
+                    }
                 }
             }
         }
@@ -113,8 +120,13 @@ impl JournalReader {
             });
         }
 
-        // 確定済み .jsonl の最大番号以下のアクティブ .open セグメントが存在する異常を検知する。
-        let max_finalized_seq: u64 = finalized.keys().next_back().copied().unwrap_or(0);
+        // 確定済み .jsonl や隔離済み .unclean と番号衝突／逆転している .open を検知する。
+        let max_closed_seq: u64 = finalized
+            .keys()
+            .chain(uncleans.keys())
+            .copied()
+            .max()
+            .unwrap_or(0);
         for (seq, (open_name, _)) in &opens {
             if finalized.contains_key(seq) {
                 corruptions.push(JournalCorruption {
@@ -124,20 +136,41 @@ impl JournalReader {
                         "segment seq={seq} exists as both finalized .jsonl and active .open"
                     ),
                 });
-            } else if *seq < max_finalized_seq {
+            } else if uncleans.contains_key(seq) {
                 corruptions.push(JournalCorruption {
                     segment_name: open_name.clone(),
                     byte_offset: None,
                     reason: format!(
-                        "active .open segment seq={seq} precedes finalized .jsonl seq={max_finalized_seq}"
+                        "segment seq={seq} exists as both quarantined .unclean and active .open"
+                    ),
+                });
+            } else if *seq < max_closed_seq {
+                corruptions.push(JournalCorruption {
+                    segment_name: open_name.clone(),
+                    byte_offset: None,
+                    reason: format!(
+                        "active .open segment seq={seq} precedes closed segment seq={max_closed_seq}"
                     ),
                 });
             }
         }
 
-        // 確定済み .jsonl とアクティブ .open を番号昇順に並べる。
+        // 隔離済み .unclean セグメントは未解決の破損証拠として必ずレポートに含める（案 6-2）。
+        for (unclean_name, _) in uncleans.values() {
+            corruptions.push(JournalCorruption {
+                segment_name: unclean_name.clone(),
+                byte_offset: None,
+                reason: "quarantined .unclean segment requires operator/recovery-batch inspection"
+                    .to_string(),
+            });
+        }
+
+        // 全セグメント（.jsonl / .unclean / .open）を番号昇順に並べる。
         let mut ordered_segments: Vec<(u64, String, PathBuf)> = Vec::new();
         for (seq, (name, path)) in finalized {
+            ordered_segments.push((seq, name, path));
+        }
+        for (seq, (name, path)) in uncleans {
             ordered_segments.push((seq, name, path));
         }
         for (seq, (name, path)) in opens {
@@ -206,7 +239,7 @@ impl JournalReader {
         })
     }
 
-    /// 1 件でも破損があれば先頭破損箇所の `JournalError(CorruptionDetected)` を返す厳格読込。
+    /// 1 件でも破損または未解決の `.unclean` 隔離セグメントがあれば `CorruptionDetected` を返す厳格読込。
     pub fn read_all_strict(&self) -> Result<Vec<JournalRecord>, JournalError> {
         let report: JournalReadReport = self.inspect_all()?;
         if let Some(first) = report.corruptions.first() {

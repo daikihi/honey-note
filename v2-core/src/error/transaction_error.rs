@@ -1,9 +1,13 @@
 //! トランザクション境界制御エラー（BEGIN / PREPARE / COMMIT / ROLLBACK）。
 //!
-//! 不変条件（Invariant）:
+//! 不変条件（Invariants）:
 //! - 先行エラー後の明示的 `ROLLBACK` が失敗した場合、`TransactionError::RollbackFailed` は
 //!   **元のエラーと Rollback エラーの双方を消失させずに保持**しなければならない（設計仕様 §7.5）。
+//! - 先行エラーのないクリーンアップ `ROLLBACK`（例: `WriteAction::NoChange` 終了時）が失敗した場合は、
+//!   架空の元エラーを作らず `original = None` として表現する。
+//! - `CommitFailed`（特に `TransactionOutcome::Unknown`）は照合に必要な `transaction_id` を型付きで保持する。
 
+use crate::domain::id::TransactionId;
 use crate::error::core_error::CoreError;
 use crate::error::db_error::SqliteErrorCode;
 use crate::error::transaction_outcome::TransactionOutcome;
@@ -30,18 +34,19 @@ pub enum TransactionError {
         message: String,
     },
 
-    /// `COMMIT` 制御の失敗（成否を断定できない場合は `outcome = TransactionOutcome::Unknown`）。
-    #[error("transaction commit failed (outcome={outcome}, code={sqlite_code:?}): {message}")]
+    /// `COMMIT` 制御の失敗（成否を断定できない場合は `outcome = TransactionOutcome::Unknown` と `transaction_id` を保持）。
+    #[error("transaction commit failed (tx={transaction_id:?}, outcome={outcome}, code={sqlite_code:?}): {message}")]
     CommitFailed {
+        transaction_id: Option<TransactionId>,
         outcome: TransactionOutcome,
         sqlite_code: Option<SqliteErrorCode>,
         message: String,
     },
 
-    /// 先行エラーに伴う明示的 `ROLLBACK` 失敗（元エラーと Rollback エラーの双方を保持）。
-    #[error("transaction rollback failed (code={rollback_sqlite_code:?}): rollback_error='{rollback_message}', original_error='{original}'")]
+    /// 明示的 `ROLLBACK` 失敗（先行エラーがある場合は元エラーと Rollback エラーの双方を保持、ない場合は `original = None`）。
+    #[error("transaction rollback failed (code={rollback_sqlite_code:?}): rollback_error='{rollback_message}', original_error='{original:?}'")]
     RollbackFailed {
-        original: Box<CoreError>,
+        original: Option<Box<CoreError>>,
         rollback_sqlite_code: Option<SqliteErrorCode>,
         rollback_message: String,
     },
@@ -70,11 +75,12 @@ impl TransactionError {
 #[cfg(test)]
 mod tests {
     use super::{TransactionError, TransactionStage};
+    use crate::domain::id::TransactionId;
     use crate::error::{
         CoreError, JournalError, JournalErrorKind, SqliteErrorCode, TransactionOutcome,
     };
 
-    /// Rollback 失敗時に元エラーと Rollback エラーの双方を消失させず保持すること
+    /// Rollback 失敗時に元エラーと Rollback エラーの双方を消失させず保持し、先行エラーなしの失敗も表現できること
     #[test]
     fn rollback_failed_preserves_both_original_and_rollback_errors() {
         let original: CoreError = CoreError::Journal(JournalError::new(
@@ -85,7 +91,7 @@ mod tests {
         ));
 
         let err: TransactionError = TransactionError::RollbackFailed {
-            original: Box::new(original.clone()),
+            original: Some(Box::new(original.clone())),
             rollback_sqlite_code: SqliteErrorCode::from_code_str("5"),
             rollback_message: "database is locked during rollback".to_string(),
         };
@@ -95,7 +101,7 @@ mod tests {
 
         match &err {
             TransactionError::RollbackFailed {
-                original: preserved,
+                original: Some(preserved),
                 rollback_sqlite_code,
                 rollback_message,
             } => {
@@ -106,23 +112,43 @@ mod tests {
                 );
                 assert!(rollback_message.contains("locked"));
             }
-            _ => panic!("expected RollbackFailed"),
+            _ => panic!("expected RollbackFailed with original error"),
         }
 
         let display: String = err.to_string();
         assert!(display.contains("disk sync failed"));
         assert!(display.contains("database is locked during rollback"));
+
+        // 先行エラーがないクリーンアップ時の Rollback 失敗では original = None となる。
+        let standalone: TransactionError = TransactionError::RollbackFailed {
+            original: None,
+            rollback_sqlite_code: SqliteErrorCode::from_code_str("5"),
+            rollback_message: "rollback busy during no-op cleanup".to_string(),
+        };
+        assert_eq!(standalone.outcome(), TransactionOutcome::RollbackFailed);
+        assert!(matches!(
+            standalone,
+            TransactionError::RollbackFailed { original: None, .. }
+        ));
     }
 
-    /// Commit 失敗時の成否不明状態（Unknown）を正確に保持すること
+    /// Commit 失敗時の成否不明状態（Unknown）と照合用 transaction_id を正確に保持すること
     #[test]
     fn commit_failed_preserves_uncertain_outcome() {
+        let tx_id: TransactionId = TransactionId::new_v4();
         let err: TransactionError = TransactionError::CommitFailed {
+            transaction_id: Some(tx_id),
             outcome: TransactionOutcome::Unknown,
             sqlite_code: None,
             message: "connection dropped during commit".to_string(),
         };
         assert_eq!(err.stage(), TransactionStage::Commit);
         assert_eq!(err.outcome(), TransactionOutcome::Unknown);
+        match err {
+            TransactionError::CommitFailed {
+                transaction_id, ..
+            } => assert_eq!(transaction_id, Some(tx_id)),
+            _ => panic!("expected CommitFailed"),
+        }
     }
 }

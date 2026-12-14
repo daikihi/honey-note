@@ -13,6 +13,7 @@ mod common;
 
 use common::TestDb;
 use serde_json::json;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tempfile::TempDir;
 use v2_core::clock::{FixedJstClock, JstDateTime};
@@ -452,19 +453,123 @@ async fn records_operation_accepted_and_blocks_normal_writes_during_replay_mode(
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].envelope.body.event_name(), "operation.accepted");
 
-    // replay_mode = 1 の状態で通常 write を開始すると DataIntegrityError で拒否される。
+    // replay_mode = 1 の状態で通常 write を開始するとコールバック実行前に DataIntegrityError で拒否される（#20）。
     sqlx::query("UPDATE tx_runtime_context SET replay_mode = 1 WHERE id = 1")
         .execute(&db.pool)
         .await
         .unwrap();
 
+    let callback_called: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+    let callback_flag: Arc<AtomicBool> = Arc::clone(&callback_called);
     let err: CoreError = manager
-        .execute_write("BlockedDuringReplay", LogContext::empty(), |_wtx| {
-            Box::pin(async { Ok(WriteAction::Commit(())) })
+        .execute_write("BlockedDuringReplay", LogContext::empty(), move |_wtx| {
+            let flag: Arc<AtomicBool> = Arc::clone(&callback_flag);
+            Box::pin(async move {
+                flag.store(true, Ordering::SeqCst);
+                Ok(WriteAction::Commit(()))
+            })
         })
         .await
         .expect_err("normal write must fail when replay_mode = 1");
     assert_eq!(err.error_code(), ErrorCode::DataIntegrityError);
+    assert!(
+        !callback_called.load(Ordering::SeqCst),
+        "callback must NOT be invoked when replay_mode = 1"
+    );
+}
+
+/// [T-07] コールバック内からの生 SQL COMMIT / ROLLBACK / SAVEPOINT が authorizer で拒否され、仮採番消失も再検証で検知されること（#17/#18）
+#[tokio::test]
+async fn blocks_direct_tx_control_sql_and_revalidates_provisional_commit_seq() {
+    let db: TestDb = TestDb::new().await;
+    let journal_dir: TempDir = TempDir::new().expect("journal temp dir");
+    let journal: Arc<FileJournalSink> =
+        Arc::new(FileJournalSink::open_default(journal_dir.path()).expect("open journal"));
+    let op_logger: Arc<InMemoryOperationLogger> = Arc::new(InMemoryOperationLogger::new());
+    let clock: Arc<FixedJstClock> = build_fixed_clock();
+    let ts_str: String = clock.now_rfc3339_millis();
+
+    let manager: TransactionManager = TransactionManager::new(
+        db.pool.clone(),
+        clock,
+        op_logger,
+        journal,
+    );
+
+    // 1. コールバック内で生 SQL の COMMIT / ROLLBACK / SAVEPOINT を試みても SQLite authorizer に拒否される。
+    let direct_commit_err: CoreError = manager
+        .execute_write("AttemptDirectCommit", LogContext::empty(), |wtx| {
+            let t: String = ts_str.clone();
+            Box::pin(async move {
+                sqlx::query(
+                    "INSERT INTO users (username, email_hash, password_hash, created_at, updated_at) \
+                     VALUES ('auth_u1', 'auth_e1', 'auth_p1', ?, ?)",
+                )
+                .bind(&t)
+                .bind(&t)
+                .execute(wtx.conn())
+                .await
+                .map_err(CoreError::from_sqlx)?;
+
+                // SAVEPOINT 拒否を確認。
+                let sp_err: sqlx::Error = sqlx::query("SAVEPOINT forbidden_sp")
+                    .execute(wtx.conn())
+                    .await
+                    .expect_err("SAVEPOINT inside callback must be denied");
+                assert!(
+                    sp_err.to_string().contains("not authorized"),
+                    "expected SQLITE_AUTH not authorized, got: {sp_err}"
+                );
+
+                // ROLLBACK 拒否を確認。
+                let rb_err: sqlx::Error = sqlx::query("ROLLBACK")
+                    .execute(wtx.conn())
+                    .await
+                    .expect_err("ROLLBACK inside callback must be denied");
+                assert!(
+                    rb_err.to_string().contains("not authorized"),
+                    "expected SQLITE_AUTH not authorized, got: {rb_err}"
+                );
+
+                // COMMIT 拒否を確認してそのままエラー返却する。
+                sqlx::query("COMMIT")
+                    .execute(wtx.conn())
+                    .await
+                    .map_err(CoreError::from_sqlx)?;
+
+                Ok(WriteAction::Commit(()))
+            })
+        })
+        .await
+        .expect_err("direct COMMIT SQL inside callback must fail");
+    assert!(direct_commit_err.to_string().contains("not authorized"));
+
+    // 直接 COMMIT は拒否され、ロールバックされたため users は 0 件のまま。
+    let user_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(user_count, 0);
+
+    // 2. 仮採番した db_transactions 行がトランザクション途中で消された場合、再呼び出し時に DataIntegrityError で中止される（#18）。
+    let vanished_err: CoreError = manager
+        .execute_write("VanishedCommitSeqRow", LogContext::empty(), |wtx| {
+            Box::pin(async move {
+                let seq: CommitSeq = wtx.ensure_commit_seq().await?;
+                sqlx::query("DELETE FROM db_transactions WHERE commit_seq = ?")
+                    .bind(seq.to_db_i64()?)
+                    .execute(wtx.conn())
+                    .await
+                    .map_err(CoreError::from_sqlx)?;
+
+                // 2 回目の ensure_commit_seq() がキャッシュを盲信せず行消失を検知する。
+                let _rechecked: CommitSeq = wtx.ensure_commit_seq().await?;
+                Ok(WriteAction::Commit(()))
+            })
+        })
+        .await
+        .expect_err("vanished provisional commit_seq row must fail with DataIntegrityError");
+    assert_eq!(vanished_err.error_code(), ErrorCode::DataIntegrityError);
 }
 
 /// [T-07] 複数並行タスクの execute_write が BEGIN IMMEDIATE で直列化され、CommitSeq 衝突や tx_change_buffer 混線が起きないこと

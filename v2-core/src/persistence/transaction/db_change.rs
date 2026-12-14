@@ -4,11 +4,11 @@
 //! - 監査トリガーが `tx_change_buffer` に蓄積した行変更を、順序付き（`change_index`）かつ
 //!   型安全な `DbChange` へ厳格変換する。
 //! - `INSERT` は `before = None` / `after = Some(Object)`、`DELETE` は `before = Some(Object)` /
-//!   `after = None`、`UPDATE` は双方 `Some(Object)` であることを検証し、不正なバッファ行を
-//!   自動修復せず `DataIntegrityError` として拒否する。
+//!   `after = None`、`UPDATE` は双方 `Some(Object)` であることを検証し、DB 読込時だけでなく
+//!   Journal からの JSON デシリアライズ時にも同じ不変条件を強制する。
 
 use crate::error::DataIntegrityError;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::fmt;
 
@@ -57,7 +57,7 @@ impl fmt::Display for DbChangeOp {
 }
 
 /// 同一 `WriteTransaction` 内で発生した 1 行分の DB 変更記録（設計仕様 §7.6）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DbChange {
     /// 同一トランザクション内の 0 始まり変更順序（`tx_change_buffer.seq ASC` 順）。
     pub change_index: u32,
@@ -73,6 +73,35 @@ pub struct DbChange {
     pub after: Option<Value>,
 }
 
+#[derive(Deserialize)]
+struct RawDbChange {
+    change_index: u32,
+    table_name: String,
+    op: DbChangeOp,
+    record_key: Value,
+    before: Option<Value>,
+    after: Option<Value>,
+}
+
+impl<'de> Deserialize<'de> for DbChange {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw: RawDbChange = RawDbChange::deserialize(deserializer)?;
+        Self::from_validated_values(
+            raw.change_index,
+            raw.table_name,
+            raw.op,
+            raw.record_key,
+            raw.before,
+            raw.after,
+            &format!("DbChange[{}]", raw.change_index),
+        )
+        .map_err(serde::de::Error::custom)
+    }
+}
+
 impl DbChange {
     /// `tx_change_buffer` の生カラム値から `DbChange` を厳格に構築する。
     pub fn from_buffer_row(
@@ -84,6 +113,38 @@ impl DbChange {
         after_json: Option<&str>,
     ) -> Result<Self, DataIntegrityError> {
         let source_location: String = format!("tx_change_buffer[{change_index}]");
+        let op: DbChangeOp = DbChangeOp::from_db_str(op_raw, &source_location, "op")?;
+        let record_key: Value =
+            parse_json_value(record_key_json, &source_location, "record_key_json")?;
+        let before: Option<Value> = match before_json {
+            Some(raw) => Some(parse_json_value(raw, &source_location, "before_json")?),
+            None => None,
+        };
+        let after: Option<Value> = match after_json {
+            Some(raw) => Some(parse_json_value(raw, &source_location, "after_json")?),
+            None => None,
+        };
+
+        Self::from_validated_values(
+            change_index,
+            table_name,
+            op,
+            record_key,
+            before,
+            after,
+            &source_location,
+        )
+    }
+
+    fn from_validated_values(
+        change_index: u32,
+        table_name: String,
+        op: DbChangeOp,
+        record_key: Value,
+        before: Option<Value>,
+        after: Option<Value>,
+        source_location: &str,
+    ) -> Result<Self, DataIntegrityError> {
         if table_name.trim().is_empty() {
             return Err(DataIntegrityError::new(
                 source_location,
@@ -92,17 +153,31 @@ impl DbChange {
             ));
         }
 
-        let op: DbChangeOp = DbChangeOp::from_db_str(op_raw, &source_location, "op")?;
-        let record_key: Value =
-            parse_json_object(record_key_json, &source_location, "record_key_json")?;
-        let before: Option<Value> = match before_json {
-            Some(raw) => Some(parse_json_object(raw, &source_location, "before_json")?),
-            None => None,
-        };
-        let after: Option<Value> = match after_json {
-            Some(raw) => Some(parse_json_object(raw, &source_location, "after_json")?),
-            None => None,
-        };
+        if !record_key.is_object() {
+            return Err(DataIntegrityError::new(
+                source_location,
+                "record_key",
+                "expected JSON object for record_key",
+            ));
+        }
+        if let Some(ref b) = before {
+            if !b.is_object() {
+                return Err(DataIntegrityError::new(
+                    source_location,
+                    "before",
+                    "expected JSON object for before row image",
+                ));
+            }
+        }
+        if let Some(ref a) = after {
+            if !a.is_object() {
+                return Err(DataIntegrityError::new(
+                    source_location,
+                    "after",
+                    "expected JSON object for after row image",
+                ));
+            }
+        }
 
         // 操作種別ごとの before / after 有無不変条件を検証する。
         match op {
@@ -110,7 +185,7 @@ impl DbChange {
                 if before.is_some() || after.is_none() {
                     return Err(DataIntegrityError::new(
                         source_location,
-                        "before_json/after_json",
+                        "before/after",
                         "INSERT change must have before=None and after=Some(Object)",
                     ));
                 }
@@ -119,7 +194,7 @@ impl DbChange {
                 if before.is_none() || after.is_none() {
                     return Err(DataIntegrityError::new(
                         source_location,
-                        "before_json/after_json",
+                        "before/after",
                         "UPDATE change must have both before=Some(Object) and after=Some(Object)",
                     ));
                 }
@@ -128,7 +203,7 @@ impl DbChange {
                 if before.is_none() || after.is_some() {
                     return Err(DataIntegrityError::new(
                         source_location,
-                        "before_json/after_json",
+                        "before/after",
                         "DELETE change must have before=Some(Object) and after=None",
                     ));
                 }
@@ -146,26 +221,18 @@ impl DbChange {
     }
 }
 
-fn parse_json_object(
+fn parse_json_value(
     raw: &str,
     source_location: &str,
     field: &str,
 ) -> Result<Value, DataIntegrityError> {
-    let parsed: Value = serde_json::from_str(raw).map_err(|err| {
+    serde_json::from_str(raw).map_err(|err| {
         DataIntegrityError::new(
             source_location,
             field,
             format!("invalid JSON in tx_change_buffer: {err}"),
         )
-    })?;
-    if !parsed.is_object() {
-        return Err(DataIntegrityError::new(
-            source_location,
-            field,
-            "expected JSON object in tx_change_buffer",
-        ));
-    }
-    Ok(parsed)
+    })
 }
 
 #[cfg(test)]
@@ -217,7 +284,7 @@ mod tests {
         assert_eq!(del.op, DbChangeOp::Delete);
     }
 
-    /// before/after 不整合や非オブジェクト JSON を DataIntegrityError で拒否すること
+    /// before/after 不整合や非オブジェクト JSON を from_buffer_row と JSON Deserialize 双方で拒否すること
     #[test]
     fn rejects_invalid_op_and_mismatched_before_after_shapes() {
         assert!(DbChange::from_buffer_row(
@@ -230,7 +297,7 @@ mod tests {
         )
         .is_err());
 
-        // INSERT なのに before あり
+        // INSERT なのに before あり（from_buffer_row / Deserialize 双方で拒否）
         assert!(DbChange::from_buffer_row(
             0,
             "users".to_string(),
@@ -241,7 +308,28 @@ mod tests {
         )
         .is_err());
 
-        // record_key が JSON 配列
+        let bad_insert_json: &str = r#"{
+            "change_index": 0,
+            "table_name": "users",
+            "op": "INSERT",
+            "record_key": {"id": 1},
+            "before": {"id": 1},
+            "after": {"id": 1}
+        }"#;
+        assert!(serde_json::from_str::<DbChange>(bad_insert_json).is_err());
+
+        // DELETE なのに after あり（Deserialize で拒否）
+        let bad_delete_json: &str = r#"{
+            "change_index": 0,
+            "table_name": "users",
+            "op": "DELETE",
+            "record_key": {"id": 1},
+            "before": {"id": 1},
+            "after": {"id": 1}
+        }"#;
+        assert!(serde_json::from_str::<DbChange>(bad_delete_json).is_err());
+
+        // record_key が JSON 配列（from_buffer_row / Deserialize 双方で拒否）
         assert!(DbChange::from_buffer_row(
             0,
             "users".to_string(),
@@ -251,5 +339,15 @@ mod tests {
             Some(r#"{"id":1}"#)
         )
         .is_err());
+
+        let bad_key_json: &str = r#"{
+            "change_index": 0,
+            "table_name": "users",
+            "op": "INSERT",
+            "record_key": [1],
+            "before": null,
+            "after": {"id": 1}
+        }"#;
+        assert!(serde_json::from_str::<DbChange>(bad_key_json).is_err());
     }
 }

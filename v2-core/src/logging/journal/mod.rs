@@ -9,8 +9,8 @@ pub mod reader;
 pub mod sink;
 
 pub use file_sink::{
-    format_finalized_segment_name, format_open_segment_name, FileJournalSink,
-    InMemoryDiagnosticSink, JournalDiagnosticSink, StderrDiagnosticSink,
+    format_finalized_segment_name, format_open_segment_name, format_unclean_segment_name,
+    FileJournalSink, InMemoryDiagnosticSink, JournalDiagnosticSink, StderrDiagnosticSink,
 };
 pub use framing::{decode_next_frame, encode_frame, DecodedJournalFrame};
 pub use reader::{JournalCorruption, JournalReadReport, JournalReader, JournalRecord};

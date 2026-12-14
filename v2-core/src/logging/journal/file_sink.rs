@@ -1,28 +1,48 @@
 //! 実ファイル版 追記専用 RecoveryJournal シンク（`FileJournalSink`）。
 //!
 //! 設計仕様（§8 / §10 / 03_phase0 §2.2）の実装要件:
-//! - 単一 Writer（`Mutex` 直列化）により、並行書き込みでもレコードが混線しない。
+//! - ディレクトリ単位の排他ロック（OS ファイルロック `.writer.lock` ＋プロセス内排他）により、
+//!   同一ディレクトリに対する二重オープンを確実に拒否する（`Arc` 共有での並行追記は直列化維持）。
 //! - 各レコードは `<byte_len_dec> <sha256_hex> <utf8_json>\n` でフレーミングする。
-//! - アクティブファイルは `recovery-NNNNNN.open`、確定済みは `recovery-NNNNNN.jsonl` とする。
-//! - サイズローテーション上限（既定 64 MiB）を超過する追記の**直前**に、
-//!   `.open` の `sync_all()` → `.jsonl` への `rename()` → 親ディレクトリ `fsync` →
-//!   新 `.open` 生成 → 親ディレクトリ `fsync` を行い、単一レコードを途中で分割しない。
+//! - アクティブファイルは `recovery-NNNNNN.open`、確定済みは `recovery-NNNNNN.jsonl`、
+//!   クラッシュ等による未検証・破損残留ファイルは無改変のまま `recovery-NNNNNN.unclean` へ隔離する。
+//! - 新規ディレクトリ作成時は親ディレクトリも含めて `fsync` する。
+//! - `write_all` の部分書込失敗時は排他保持のまま開始位置へ `set_len`＋`sync_all` で巻き戻し、
+//!   巻き戻し自体も失敗した場合は修復まで以降の追記を拒否する（`Tainted`）。
+//! - ローテーション途中で `fsync_dir` や新 `.open` 作成に失敗した場合は `PendingRotation` 状態へ
+//!   移行し、次回呼び出しで残り工程を安全に再開してから追記を許可する。
 //! - Unix 環境ではディレクトリ `0700`・セグメントファイル `0600` を強制する。
-//! - Journal Writer 自身が失敗した場合は、独立した診断チャネル（既定: `stderr` 構造化 JSON）へ出力する。
 
 use crate::error::{JournalError, JournalErrorKind};
-use crate::logging::journal::framing::encode_frame;
+use crate::logging::event::EventEnvelope;
+use crate::logging::journal::framing::{decode_next_frame, encode_frame};
 use crate::logging::journal::sink::{
     JournalSink, JournalWriteReceipt, DEFAULT_ROTATION_THRESHOLD_BYTES,
 };
 use serde_json::json;
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+/// 同一プロセス内での二重オープンを防ぐアクティブジャーナルディレクトリ集合。
+static ACTIVE_JOURNAL_DIRS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
+fn active_journal_dirs() -> &'static Mutex<HashSet<PathBuf>> {
+    ACTIVE_JOURNAL_DIRS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// セグメントファイルの種別。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SegmentKind {
+    Open,
+    Finalized,
+    Unclean,
+}
 
 /// Journal Writer 障害時に独立チャネルへ診断メッセージを送出するトレイト。
 pub trait JournalDiagnosticSink: Send + Sync {
@@ -75,14 +95,16 @@ impl JournalDiagnosticSink for InMemoryDiagnosticSink {
     }
 }
 
-/// セグメントファイル名 `recovery-NNNNNN.open` または `recovery-NNNNNN.jsonl` を解析する。
+/// セグメントファイル名 `recovery-NNNNNN.{open,jsonl,unclean}` を解析する。
 /// 6 桁ゼロ埋めを標準とし、1,000,000 以上（7 桁以上・先頭ゼロなし）の連番も受理する。
-pub(crate) fn parse_segment_filename(name: &str) -> Option<(u64, bool)> {
+pub(crate) fn parse_segment_filename(name: &str) -> Option<(u64, SegmentKind)> {
     let rest: &str = name.strip_prefix("recovery-")?;
-    let (num_str, is_open): (&str, bool) = if let Some(s) = rest.strip_suffix(".open") {
-        (s, true)
+    let (num_str, kind): (&str, SegmentKind) = if let Some(s) = rest.strip_suffix(".open") {
+        (s, SegmentKind::Open)
     } else if let Some(s) = rest.strip_suffix(".jsonl") {
-        (s, false)
+        (s, SegmentKind::Finalized)
+    } else if let Some(s) = rest.strip_suffix(".unclean") {
+        (s, SegmentKind::Unclean)
     } else {
         return None;
     };
@@ -95,7 +117,7 @@ pub(crate) fn parse_segment_filename(name: &str) -> Option<(u64, bool)> {
     }
     let seq: u64 = num_str.parse::<u64>().ok()?;
     if seq >= 1 {
-        Some((seq, is_open))
+        Some((seq, kind))
     } else {
         None
     }
@@ -111,7 +133,26 @@ pub fn format_finalized_segment_name(seq: u64) -> String {
     format!("recovery-{seq:06}.jsonl")
 }
 
-struct ActiveWriterState {
+/// セグメント番号から未検証隔離済み（`.unclean`）ファイル名を生成する。
+pub fn format_unclean_segment_name(seq: u64) -> String {
+    format!("recovery-{seq:06}.unclean")
+}
+
+struct DirectoryLockGuard {
+    canonical_dir: PathBuf,
+    _lock_file: File,
+}
+
+impl Drop for DirectoryLockGuard {
+    fn drop(&mut self) {
+        let mut dirs: MutexGuard<'_, HashSet<PathBuf>> = active_journal_dirs()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        dirs.remove(&self.canonical_dir);
+    }
+}
+
+struct OpenSegment {
     seq: u64,
     segment_name: String,
     path: PathBuf,
@@ -119,12 +160,29 @@ struct ActiveWriterState {
     current_size: u64,
 }
 
+enum WriterState {
+    /// 通常追記可能状態。
+    Ready(OpenSegment),
+    /// `.open -> .jsonl` のリネームは完了したが、親ディレクトリ同期または新 `.open` 作成が未完了。
+    PendingRotation {
+        finalized_seq: u64,
+        rename_dir_synced: bool,
+    },
+    /// 部分書込の巻き戻しに失敗し、修復完了まで以降の追記を拒否する状態。
+    Tainted { reason: String },
+}
+
 /// 実ファイルへ追記・`sync_all`・サイズローテーションを行う `JournalSink` 実装。
 pub struct FileJournalSink {
     journal_dir: PathBuf,
     rotation_threshold_bytes: u64,
     diagnostic_sink: Arc<dyn JournalDiagnosticSink>,
-    writer: Mutex<ActiveWriterState>,
+    _dir_lock: DirectoryLockGuard,
+    writer: Mutex<WriterState>,
+    #[cfg(test)]
+    inject_partial_write_once: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    inject_rollback_fail_once: std::sync::atomic::AtomicBool,
 }
 
 impl FileJournalSink {
@@ -153,19 +211,13 @@ impl FileJournalSink {
         }
 
         let dir_path: PathBuf = journal_dir.as_ref().to_path_buf();
-        fs::create_dir_all(&dir_path).map_err(|err| {
-            let je: JournalError = JournalError::new(
-                JournalErrorKind::Io,
-                Some(dir_path.display().to_string()),
-                None,
-                format!("failed to create journal directory: {err}"),
-            );
-            emit_diagnostic(&*diagnostic_sink, "open_dir", &je);
-            je
-        })?;
+        create_dir_all_durable(&dir_path, &*diagnostic_sink)?;
         enforce_dir_mode_0700(&dir_path, &*diagnostic_sink)?;
 
-        let mut max_finalized_seq: u64 = 0;
+        // ディレクトリ走査前に排他ロック（プロセス内 + OS ファイルロック）を取得する。
+        let dir_lock: DirectoryLockGuard = acquire_directory_lock(&dir_path, &*diagnostic_sink)?;
+
+        let mut max_closed_seq: u64 = 0;
         let mut open_segments: Vec<(u64, String, PathBuf)> = Vec::new();
 
         let entries: fs::ReadDir = fs::read_dir(&dir_path).map_err(|err| {
@@ -192,11 +244,16 @@ impl FileJournalSink {
             let Some(file_name) = file_name_os.to_str() else {
                 continue;
             };
-            if let Some((seq, is_open)) = parse_segment_filename(file_name) {
-                if is_open {
-                    open_segments.push((seq, file_name.to_string(), entry.path()));
-                } else if seq > max_finalized_seq {
-                    max_finalized_seq = seq;
+            if let Some((seq, kind)) = parse_segment_filename(file_name) {
+                match kind {
+                    SegmentKind::Open => {
+                        open_segments.push((seq, file_name.to_string(), entry.path()));
+                    }
+                    SegmentKind::Finalized | SegmentKind::Unclean => {
+                        if seq > max_closed_seq {
+                            max_closed_seq = seq;
+                        }
+                    }
                 }
             }
         }
@@ -215,24 +272,42 @@ impl FileJournalSink {
             return Err(je);
         }
 
-        let state: ActiveWriterState = if let Some((open_seq, seg_name, open_path)) =
+        let open_seg: OpenSegment = if let Some((open_seq, seg_name, open_path)) =
             open_segments.pop()
         {
-            if open_seq <= max_finalized_seq {
+            if open_seq <= max_closed_seq {
                 let je: JournalError = JournalError::new(
                     JournalErrorKind::CorruptionDetected,
                     Some(seg_name),
                     None,
                     format!(
-                        "active .open segment seq={open_seq} is not greater than finalized seq={max_finalized_seq}"
+                        "active .open segment seq={open_seq} is not greater than closed seq={max_closed_seq}"
                     ),
                 );
                 emit_diagnostic(&*diagnostic_sink, "open_segment", &je);
                 return Err(je);
             }
-            open_existing_segment(open_seq, seg_name, open_path, &*diagnostic_sink)?
+
+            // 既存 .open の全フレーム整合性を検証する。
+            // 途中切断・破損が見つかった場合は元ファイルを無改変のまま .unclean へ隔離し、
+            // 新規 .open（連番 +1）へ安全に切り替える（案 6-2）。
+            match validate_open_segment_frames(&seg_name, &open_path) {
+                Ok(()) => open_existing_segment(open_seq, seg_name, open_path, &*diagnostic_sink)?,
+                Err(corrupt_err) => {
+                    quarantine_unclean_segment(
+                        &dir_path,
+                        open_seq,
+                        &seg_name,
+                        &open_path,
+                        &corrupt_err,
+                        &*diagnostic_sink,
+                    )?;
+                    let next_seq: u64 = open_seq.saturating_add(1);
+                    create_new_segment(&dir_path, next_seq, &*diagnostic_sink)?
+                }
+            }
         } else {
-            let next_seq: u64 = max_finalized_seq.saturating_add(1);
+            let next_seq: u64 = max_closed_seq.saturating_add(1);
             create_new_segment(&dir_path, next_seq, &*diagnostic_sink)?
         };
 
@@ -240,7 +315,12 @@ impl FileJournalSink {
             journal_dir: dir_path,
             rotation_threshold_bytes,
             diagnostic_sink,
-            writer: Mutex::new(state),
+            _dir_lock: dir_lock,
+            writer: Mutex::new(WriterState::Ready(open_seg)),
+            #[cfg(test)]
+            inject_partial_write_once: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            inject_rollback_fail_once: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -249,27 +329,49 @@ impl FileJournalSink {
         &self.journal_dir
     }
 
-    /// 現在のアクティブセグメント名を返す。
+    /// 現在のアクティブセグメント名を返す（ローテーション再開待ち／Tainted 時は状態名を返す）。
     pub fn active_segment_name(&self) -> String {
-        let guard: MutexGuard<'_, ActiveWriterState> = self
+        let guard: MutexGuard<'_, WriterState> = self
             .writer
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.segment_name.clone()
+        match &*guard {
+            WriterState::Ready(seg) => seg.segment_name.clone(),
+            WriterState::PendingRotation { finalized_seq, .. } => {
+                format_open_segment_name(finalized_seq.saturating_add(1))
+            }
+            WriterState::Tainted { .. } => "<tainted>".to_string(),
+        }
     }
 
     /// 現在のアクティブセグメントのバイトサイズを返す。
     pub fn active_segment_size(&self) -> u64 {
-        let guard: MutexGuard<'_, ActiveWriterState> = self
+        let guard: MutexGuard<'_, WriterState> = self
             .writer
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.current_size
+        match &*guard {
+            WriterState::Ready(seg) => seg.current_size,
+            WriterState::PendingRotation { .. } | WriterState::Tainted { .. } => 0,
+        }
     }
 
     /// 構造化診断メッセージを独立診断シンクへ直接送出する。
     pub fn emit_writer_diagnostic(&self, stage: &str, err: &JournalError) {
         emit_diagnostic(&*self.diagnostic_sink, stage, err);
+    }
+
+    /// テスト用: ローテーション途中失敗（`PendingRotation`）からの再開挙動を検証するための内部フック。
+    #[cfg(test)]
+    fn force_pending_rotation_for_test(&self, finalized_seq: u64, rename_dir_synced: bool) {
+        let mut guard: MutexGuard<'_, WriterState> = self
+            .writer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = WriterState::PendingRotation {
+            finalized_seq,
+            rename_dir_synced,
+        };
     }
 }
 
@@ -278,7 +380,7 @@ impl JournalSink for FileJournalSink {
         let frame: Vec<u8> = encode_frame(payload_utf8_json)?;
         let frame_len_u64: u64 = frame.len() as u64;
 
-        let mut state: MutexGuard<'_, ActiveWriterState> = self.writer.lock().map_err(|_| {
+        let mut state: MutexGuard<'_, WriterState> = self.writer.lock().map_err(|_| {
             let je: JournalError = JournalError::new(
                 JournalErrorKind::Io,
                 None,
@@ -290,31 +392,130 @@ impl JournalSink for FileJournalSink {
         })?;
 
         let mut rotated: bool = false;
+        // もし前回のローテーション途中で失敗していたら、ここで残り工程を完遂する。
+        if matches!(&*state, WriterState::PendingRotation { .. }) {
+            complete_pending_rotation(&self.journal_dir, &mut state, &*self.diagnostic_sink)?;
+            rotated = true;
+        }
+
+        if let WriterState::Tainted { ref reason } = *state {
+            let je: JournalError = JournalError::new(
+                JournalErrorKind::WriteFailed,
+                None,
+                None,
+                format!("journal writer is tainted after unrecoverable partial write: {reason}"),
+            );
+            emit_diagnostic(&*self.diagnostic_sink, "tainted", &je);
+            return Err(je);
+        }
+
         // 既存レコードが 1 件以上あり、今回のフレーム追記で上限を超える場合は追記前にローテーションする。
-        // 単一レコードが上限を超える場合でも途中分割は行わない。
-        if state.current_size > 0
-            && state.current_size.saturating_add(frame_len_u64) > self.rotation_threshold_bytes
-        {
+        let needs_rotation: bool = match &*state {
+            WriterState::Ready(seg) => {
+                seg.current_size > 0
+                    && seg.current_size.saturating_add(frame_len_u64)
+                        > self.rotation_threshold_bytes
+            }
+            _ => false,
+        };
+
+        if needs_rotation {
             rotate_segment(&self.journal_dir, &mut state, &*self.diagnostic_sink)?;
             rotated = true;
         }
 
-        let byte_offset: u64 = state.current_size;
-        state.file.write_all(&frame).map_err(|err| {
+        let seg: &mut OpenSegment = match &mut *state {
+            WriterState::Ready(seg) => seg,
+            _ => unreachable!("state must be Ready after rotation check"),
+        };
+
+        let byte_offset: u64 = seg.current_size;
+        if let Err(seek_err) = seg.file.seek(SeekFrom::Start(byte_offset)) {
             let je: JournalError = JournalError::new(
                 JournalErrorKind::WriteFailed,
-                Some(state.segment_name.clone()),
+                Some(seg.segment_name.clone()),
                 Some(byte_offset),
-                format!("failed to write framed journal record: {err}"),
+                format!("failed to seek journal segment before write: {seek_err}"),
+            );
+            emit_diagnostic(&*self.diagnostic_sink, "append_seek", &je);
+            return Err(je);
+        }
+
+        let write_result: std::io::Result<()> = {
+            #[cfg(test)]
+            {
+                if self
+                    .inject_partial_write_once
+                    .swap(false, std::sync::atomic::Ordering::AcqRel)
+                {
+                    let half: usize = (frame.len() / 2).max(1);
+                    let _ = seg.file.write_all(&frame[..half]);
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "injected partial frame write",
+                    ))
+                } else {
+                    seg.file.write_all(&frame)
+                }
+            }
+            #[cfg(not(test))]
+            {
+                seg.file.write_all(&frame)
+            }
+        };
+
+        if let Err(write_err) = write_result {
+            let seg_name: String = seg.segment_name.clone();
+            // 部分書込断片を放置すると後続レコードも復元不能になるため、開始位置へ巻き戻して同期する。
+            let rollback_res: std::io::Result<()> = {
+                #[cfg(test)]
+                let force_rb_fail: bool = self
+                    .inject_rollback_fail_once
+                    .swap(false, std::sync::atomic::Ordering::AcqRel);
+                #[cfg(not(test))]
+                let force_rb_fail: bool = false;
+
+                if force_rb_fail {
+                    Err(std::io::Error::other("injected rollback set_len failure"))
+                } else {
+                    seg.file
+                        .set_len(byte_offset)
+                        .and_then(|()| seg.file.seek(SeekFrom::Start(byte_offset)).map(|_| ()))
+                        .and_then(|()| seg.file.sync_all())
+                }
+            };
+
+            if let Err(rb_err) = rollback_res {
+                let reason: String = format!(
+                    "write failed ({write_err}) and rollback to offset {byte_offset} failed ({rb_err})"
+                );
+                *state = WriterState::Tainted {
+                    reason: reason.clone(),
+                };
+                let je: JournalError = JournalError::new(
+                    JournalErrorKind::WriteFailed,
+                    Some(seg_name),
+                    Some(byte_offset),
+                    reason,
+                );
+                emit_diagnostic(&*self.diagnostic_sink, "append_rollback_failed", &je);
+                return Err(je);
+            }
+
+            let je: JournalError = JournalError::new(
+                JournalErrorKind::WriteFailed,
+                Some(seg_name),
+                Some(byte_offset),
+                format!("failed to write framed journal record (rolled back partial write): {write_err}"),
             );
             emit_diagnostic(&*self.diagnostic_sink, "append_record", &je);
-            je
-        })?;
+            return Err(je);
+        }
 
-        state.current_size = state.current_size.saturating_add(frame_len_u64);
+        seg.current_size = seg.current_size.saturating_add(frame_len_u64);
 
         Ok(JournalWriteReceipt {
-            segment_name: state.segment_name.clone(),
+            segment_name: seg.segment_name.clone(),
             byte_offset,
             bytes_written: frame_len_u64,
             rotated,
@@ -322,7 +523,7 @@ impl JournalSink for FileJournalSink {
     }
 
     fn sync(&self) -> Result<(), JournalError> {
-        let state: MutexGuard<'_, ActiveWriterState> = self.writer.lock().map_err(|_| {
+        let mut state: MutexGuard<'_, WriterState> = self.writer.lock().map_err(|_| {
             let je: JournalError = JournalError::new(
                 JournalErrorKind::SyncFailed,
                 None,
@@ -333,57 +534,307 @@ impl JournalSink for FileJournalSink {
             je
         })?;
 
-        state.file.sync_all().map_err(|err| {
-            let je: JournalError = JournalError::new(
-                JournalErrorKind::SyncFailed,
-                Some(state.segment_name.clone()),
-                Some(state.current_size),
-                format!("failed to sync journal segment: {err}"),
-            );
-            emit_diagnostic(&*self.diagnostic_sink, "sync", &je);
-            je
-        })
+        if matches!(&*state, WriterState::PendingRotation { .. }) {
+            complete_pending_rotation(&self.journal_dir, &mut state, &*self.diagnostic_sink)?;
+        }
+
+        match &*state {
+            WriterState::Ready(seg) => seg.file.sync_all().map_err(|err| {
+                let je: JournalError = JournalError::new(
+                    JournalErrorKind::SyncFailed,
+                    Some(seg.segment_name.clone()),
+                    Some(seg.current_size),
+                    format!("failed to sync journal segment: {err}"),
+                );
+                emit_diagnostic(&*self.diagnostic_sink, "sync", &je);
+                je
+            }),
+            WriterState::Tainted { reason } => {
+                let je: JournalError = JournalError::new(
+                    JournalErrorKind::SyncFailed,
+                    None,
+                    None,
+                    format!("journal writer is tainted: {reason}"),
+                );
+                emit_diagnostic(&*self.diagnostic_sink, "sync_tainted", &je);
+                Err(je)
+            }
+            WriterState::PendingRotation { .. } => unreachable!(),
+        }
     }
 }
 
 fn rotate_segment(
     journal_dir: &Path,
-    state: &mut ActiveWriterState,
+    writer_state: &mut WriterState,
     diagnostic_sink: &dyn JournalDiagnosticSink,
 ) -> Result<(), JournalError> {
-    // 1. 現在の .open ファイルをディスクへ完全同期する。
-    state.file.sync_all().map_err(|err| {
-        let je: JournalError = JournalError::new(
-            JournalErrorKind::RotationFailed,
-            Some(state.segment_name.clone()),
-            Some(state.current_size),
-            format!("failed to sync .open segment before rotation: {err}"),
-        );
-        emit_diagnostic(diagnostic_sink, "rotate_sync_old", &je);
-        je
-    })?;
+    let (seq, seg_name, old_path, current_size): (u64, String, PathBuf, u64) = match writer_state {
+        WriterState::Ready(seg) => {
+            // 1. 現在の .open ファイルをディスクへ完全同期する。
+            seg.file.sync_all().map_err(|err| {
+                let je: JournalError = JournalError::new(
+                    JournalErrorKind::RotationFailed,
+                    Some(seg.segment_name.clone()),
+                    Some(seg.current_size),
+                    format!("failed to sync .open segment before rotation: {err}"),
+                );
+                emit_diagnostic(diagnostic_sink, "rotate_sync_old", &je);
+                je
+            })?;
+            (seg.seq, seg.segment_name.clone(), seg.path.clone(), seg.current_size)
+        }
+        _ => return Ok(()),
+    };
 
     // 2. .open -> .jsonl へ原子的にリネームする。
-    let finalized_name: String = format_finalized_segment_name(state.seq);
+    let finalized_name: String = format_finalized_segment_name(seq);
     let finalized_path: PathBuf = journal_dir.join(&finalized_name);
-    fs::rename(&state.path, &finalized_path).map_err(|err| {
+    fs::rename(&old_path, &finalized_path).map_err(|err| {
         let je: JournalError = JournalError::new(
             JournalErrorKind::RotationFailed,
-            Some(state.segment_name.clone()),
-            Some(state.current_size),
-            format!("failed to rename {} to {}: {err}", state.segment_name, finalized_name),
+            Some(seg_name.clone()),
+            Some(current_size),
+            format!("failed to rename {seg_name} to {finalized_name}: {err}"),
         );
         emit_diagnostic(diagnostic_sink, "rotate_rename", &je);
         je
     })?;
 
-    // 3. 親ディレクトリを fsync してリネーム結果を永続化する。
-    fsync_dir(journal_dir, &finalized_name, diagnostic_sink)?;
+    // リネーム完了時点で直ちに PendingRotation 状態へ遷移させ、以降で失敗しても旧 .open へ戻らない。
+    *writer_state = WriterState::PendingRotation {
+        finalized_seq: seq,
+        rename_dir_synced: false,
+    };
 
-    // 4. 次番号の新しい .open セグメントを 0600 で作成し、再度親ディレクトリを fsync する。
-    let next_seq: u64 = state.seq.saturating_add(1);
-    let next_state: ActiveWriterState = create_new_segment(journal_dir, next_seq, diagnostic_sink)?;
-    *state = next_state;
+    complete_pending_rotation(journal_dir, writer_state, diagnostic_sink)
+}
+
+fn complete_pending_rotation(
+    journal_dir: &Path,
+    writer_state: &mut WriterState,
+    diagnostic_sink: &dyn JournalDiagnosticSink,
+) -> Result<(), JournalError> {
+    let (finalized_seq, rename_dir_synced): (u64, bool) = match *writer_state {
+        WriterState::PendingRotation {
+            finalized_seq,
+            rename_dir_synced,
+        } => (finalized_seq, rename_dir_synced),
+        _ => return Ok(()),
+    };
+
+    let finalized_name: String = format_finalized_segment_name(finalized_seq);
+    if !rename_dir_synced {
+        fsync_dir(journal_dir, &finalized_name, diagnostic_sink)?;
+        *writer_state = WriterState::PendingRotation {
+            finalized_seq,
+            rename_dir_synced: true,
+        };
+    }
+
+    let next_seq: u64 = finalized_seq.saturating_add(1);
+    let next_name: String = format_open_segment_name(next_seq);
+    let next_path: PathBuf = journal_dir.join(&next_name);
+
+    // 前回の再開時に新 .open 作成後の fsync_dir だけ失敗していた場合は既存空ファイルを引き継ぐ。
+    let next_seg: OpenSegment = if next_path.exists() {
+        let existing: OpenSegment =
+            open_existing_segment(next_seq, next_name.clone(), next_path, diagnostic_sink)?;
+        fsync_dir(journal_dir, &next_name, diagnostic_sink)?;
+        existing
+    } else {
+        create_new_segment(journal_dir, next_seq, diagnostic_sink)?
+    };
+
+    *writer_state = WriterState::Ready(next_seg);
+    Ok(())
+}
+
+fn acquire_directory_lock(
+    dir_path: &Path,
+    diagnostic_sink: &dyn JournalDiagnosticSink,
+) -> Result<DirectoryLockGuard, JournalError> {
+    let canonical_dir: PathBuf = fs::canonicalize(dir_path).map_err(|err| {
+        let je: JournalError = JournalError::new(
+            JournalErrorKind::Io,
+            Some(dir_path.display().to_string()),
+            None,
+            format!("failed to canonicalize journal directory: {err}"),
+        );
+        emit_diagnostic(diagnostic_sink, "canonicalize_dir", &je);
+        je
+    })?;
+
+    // 1. 同一プロセス内の二重オープンを即座に拒否する。
+    {
+        let mut dirs: MutexGuard<'_, HashSet<PathBuf>> = active_journal_dirs()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if dirs.contains(&canonical_dir) {
+            let je: JournalError = JournalError::new(
+                JournalErrorKind::Io,
+                Some(canonical_dir.display().to_string()),
+                None,
+                "journal directory is already open by another FileJournalSink in this process",
+            );
+            emit_diagnostic(diagnostic_sink, "lock_dir_in_process", &je);
+            return Err(je);
+        }
+        dirs.insert(canonical_dir.clone());
+    }
+
+    // 2. OS レベルの非ブロッキング排他ファイルロック（.writer.lock）を取得する。
+    let lock_path: PathBuf = canonical_dir.join(".writer.lock");
+    let mut opts: OpenOptions = OpenOptions::new();
+    opts.create(true).read(true).write(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+
+    let lock_file: File = match opts.open(&lock_path) {
+        Ok(f) => f,
+        Err(err) => {
+            active_journal_dirs()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&canonical_dir);
+            let je: JournalError = JournalError::new(
+                JournalErrorKind::Io,
+                Some(lock_path.display().to_string()),
+                None,
+                format!("failed to open journal directory lock file: {err}"),
+            );
+            emit_diagnostic(diagnostic_sink, "open_lock_file", &je);
+            return Err(je);
+        }
+    };
+
+    if let Err(err) = lock_file.try_lock() {
+        active_journal_dirs()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&canonical_dir);
+        let je: JournalError = JournalError::new(
+            JournalErrorKind::Io,
+            Some(lock_path.display().to_string()),
+            None,
+            format!("journal directory is already locked by another writer process: {err}"),
+        );
+        emit_diagnostic(diagnostic_sink, "try_lock_file", &je);
+        return Err(je);
+    }
+
+    let _ = enforce_file_mode_0600(&lock_path, ".writer.lock", diagnostic_sink);
+
+    Ok(DirectoryLockGuard {
+        canonical_dir,
+        _lock_file: lock_file,
+    })
+}
+
+fn create_dir_all_durable(
+    target_dir: &Path,
+    diagnostic_sink: &dyn JournalDiagnosticSink,
+) -> Result<(), JournalError> {
+    let mut missing: Vec<PathBuf> = Vec::new();
+    let mut cur: Option<&Path> = Some(target_dir);
+    while let Some(p) = cur {
+        if p.as_os_str().is_empty() || p.exists() {
+            break;
+        }
+        missing.push(p.to_path_buf());
+        cur = p.parent();
+    }
+    missing.reverse();
+
+    for dir in missing {
+        fs::create_dir(&dir).map_err(|err| {
+            let je: JournalError = JournalError::new(
+                JournalErrorKind::Io,
+                Some(dir.display().to_string()),
+                None,
+                format!("failed to create journal directory: {err}"),
+            );
+            emit_diagnostic(diagnostic_sink, "create_dir", &je);
+            je
+        })?;
+        enforce_dir_mode_0700(&dir, diagnostic_sink)?;
+
+        // 新規作成したディレクトリの親エントリを fsync して電源断でもパスが消失しないようにする。
+        let parent_dir: &Path = match dir.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let dir_label: String = dir.display().to_string();
+        fsync_dir(parent_dir, &dir_label, diagnostic_sink)?;
+    }
+
+    Ok(())
+}
+
+fn validate_open_segment_frames(segment_name: &str, path: &Path) -> Result<(), JournalError> {
+    let bytes: Vec<u8> = fs::read(path).map_err(|err| {
+        JournalError::new(
+            JournalErrorKind::Io,
+            Some(segment_name.to_string()),
+            None,
+            format!("failed to read existing .open segment for validation: {err}"),
+        )
+    })?;
+
+    let mut offset: usize = 0;
+    while offset < bytes.len() {
+        match decode_next_frame(segment_name, &bytes, offset)? {
+            Some(frame) => {
+                EventEnvelope::from_json_bytes(&frame.payload_utf8_json).map_err(|err| {
+                    JournalError::new(
+                        JournalErrorKind::CorruptionDetected,
+                        Some(segment_name.to_string()),
+                        Some(frame.byte_offset),
+                        format!("invalid EventEnvelope JSON in existing .open segment: {err}"),
+                    )
+                })?;
+                offset = frame.next_offset;
+            }
+            None => break,
+        }
+    }
+    Ok(())
+}
+
+fn quarantine_unclean_segment(
+    journal_dir: &Path,
+    seq: u64,
+    seg_name: &str,
+    open_path: &Path,
+    corrupt_err: &JournalError,
+    diagnostic_sink: &dyn JournalDiagnosticSink,
+) -> Result<(), JournalError> {
+    let unclean_name: String = format_unclean_segment_name(seq);
+    let unclean_path: PathBuf = journal_dir.join(&unclean_name);
+
+    fs::rename(open_path, &unclean_path).map_err(|err| {
+        let je: JournalError = JournalError::new(
+            JournalErrorKind::RotationFailed,
+            Some(seg_name.to_string()),
+            corrupt_err.byte_offset,
+            format!("failed to quarantine unclean segment {seg_name} to {unclean_name}: {err}"),
+        );
+        emit_diagnostic(diagnostic_sink, "quarantine_unclean_rename", &je);
+        je
+    })?;
+
+    fsync_dir(journal_dir, &unclean_name, diagnostic_sink)?;
+
+    let notice: JournalError = JournalError::new(
+        JournalErrorKind::CorruptionDetected,
+        Some(unclean_name),
+        corrupt_err.byte_offset,
+        format!(
+            "quarantined unclean .open segment without modification for audit/recovery batch: {}",
+            corrupt_err.message
+        ),
+    );
+    emit_diagnostic(diagnostic_sink, "quarantined_unclean_open_segment", &notice);
     Ok(())
 }
 
@@ -392,10 +843,10 @@ fn open_existing_segment(
     segment_name: String,
     path: PathBuf,
     diagnostic_sink: &dyn JournalDiagnosticSink,
-) -> Result<ActiveWriterState, JournalError> {
+) -> Result<OpenSegment, JournalError> {
     let mut opts: OpenOptions = OpenOptions::new();
-    opts.create(false).append(true).read(true);
-    let file: File = opts.open(&path).map_err(|err| {
+    opts.create(false).read(true).write(true);
+    let mut file: File = opts.open(&path).map_err(|err| {
         let je: JournalError = JournalError::new(
             JournalErrorKind::Io,
             Some(segment_name.clone()),
@@ -407,21 +858,21 @@ fn open_existing_segment(
     })?;
     enforce_file_mode_0600(&path, &segment_name, diagnostic_sink)?;
 
-    let metadata: fs::Metadata = file.metadata().map_err(|err| {
+    let current_size: u64 = file.seek(SeekFrom::End(0)).map_err(|err| {
         JournalError::new(
             JournalErrorKind::Io,
             Some(segment_name.clone()),
             None,
-            format!("failed to stat journal segment: {err}"),
+            format!("failed to seek existing journal segment: {err}"),
         )
     })?;
 
-    Ok(ActiveWriterState {
+    Ok(OpenSegment {
         seq,
         segment_name,
         path,
         file,
-        current_size: metadata.len(),
+        current_size,
     })
 }
 
@@ -429,12 +880,12 @@ fn create_new_segment(
     journal_dir: &Path,
     seq: u64,
     diagnostic_sink: &dyn JournalDiagnosticSink,
-) -> Result<ActiveWriterState, JournalError> {
+) -> Result<OpenSegment, JournalError> {
     let segment_name: String = format_open_segment_name(seq);
     let path: PathBuf = journal_dir.join(&segment_name);
 
     let mut opts: OpenOptions = OpenOptions::new();
-    opts.create_new(true).append(true).read(true);
+    opts.create_new(true).read(true).write(true);
     #[cfg(unix)]
     opts.mode(0o600);
 
@@ -451,7 +902,7 @@ fn create_new_segment(
     enforce_file_mode_0600(&path, &segment_name, diagnostic_sink)?;
     fsync_dir(journal_dir, &segment_name, diagnostic_sink)?;
 
-    Ok(ActiveWriterState {
+    Ok(OpenSegment {
         seq,
         segment_name,
         path,
@@ -554,34 +1005,42 @@ fn emit_diagnostic(sink: &dyn JournalDiagnosticSink, stage: &str, err: &JournalE
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_segment_filename, FileJournalSink, InMemoryDiagnosticSink,
+        parse_segment_filename, FileJournalSink, InMemoryDiagnosticSink, SegmentKind,
     };
+    use crate::clock::JstDateTime;
     use crate::error::{JournalError, JournalErrorKind};
+    use crate::logging::context::LogContext;
+    use crate::logging::event::{EventEnvelope, LogEvent, OperationStartedPayload};
+    use crate::logging::journal::{JournalSink, JournalWriteReceipt};
+    use std::fs;
     use std::sync::Arc;
     use tempfile::TempDir;
 
-    /// セグメントファイル名パーサが 6 桁・7 桁以上を受理し、0 番・先頭ゼロ 7 桁・無関係ファイルを拒否すること
+    /// セグメントファイル名パーサが .open/.jsonl/.unclean（6〜7桁）を受理し、不正・無関係名を拒否すること
     #[test]
     fn parses_valid_segment_filenames_and_rejects_invalid_or_unrelated_names() {
         assert_eq!(
             parse_segment_filename("recovery-000001.open"),
-            Some((1, true))
+            Some((1, SegmentKind::Open))
         );
         assert_eq!(
             parse_segment_filename("recovery-999999.jsonl"),
-            Some((999_999, false))
+            Some((999_999, SegmentKind::Finalized))
+        );
+        assert_eq!(
+            parse_segment_filename("recovery-000003.unclean"),
+            Some((3, SegmentKind::Unclean))
         );
         assert_eq!(
             parse_segment_filename("recovery-1000000.open"),
-            Some((1_000_000, true))
+            Some((1_000_000, SegmentKind::Open))
         );
 
-        // 0 番・桁数不足・7 桁先頭ゼロ・無関係ファイルはすべて None。
         assert_eq!(parse_segment_filename("recovery-000000.open"), None);
         assert_eq!(parse_segment_filename("recovery-00001.open"), None);
         assert_eq!(parse_segment_filename("recovery-0100000.open"), None);
+        assert_eq!(parse_segment_filename(".writer.lock"), None);
         assert_eq!(parse_segment_filename(".DS_Store"), None);
-        assert_eq!(parse_segment_filename("README.md"), None);
     }
 
     /// rotation_threshold_bytes == 0 での FileJournalSink オープンが拒否されること
@@ -596,5 +1055,173 @@ mod tests {
             };
         assert_eq!(err.kind, JournalErrorKind::Io);
         assert!(err.message.contains("rotation_threshold_bytes"));
+    }
+
+    /// 同一ディレクトリへの二重オープンが排他ロックで拒否され、クローズ後は再オープンできること
+    #[test]
+    fn rejects_duplicate_open_on_same_directory_until_dropped() {
+        let temp_dir: TempDir = TempDir::new().expect("temp dir");
+        let diag: Arc<InMemoryDiagnosticSink> = Arc::new(InMemoryDiagnosticSink::new());
+
+        {
+            let _first: FileJournalSink =
+                FileJournalSink::open_with_options(temp_dir.path(), 4096, diag.clone())
+                    .expect("first open succeeds");
+            let second_err: JournalError =
+                match FileJournalSink::open_with_options(temp_dir.path(), 4096, diag.clone()) {
+                    Ok(_) => panic!("second open on same directory must fail"),
+                    Err(e) => e,
+                };
+            assert_eq!(second_err.kind, JournalErrorKind::Io);
+            assert!(second_err.message.contains("already open"));
+        }
+
+        // 先行シンクが Drop されれば再オープンできる。
+        let _reopened: FileJournalSink =
+            FileJournalSink::open_with_options(temp_dir.path(), 4096, diag)
+                .expect("reopen after drop must succeed");
+    }
+
+    /// PendingRotation 状態から次回 append_record で新 .open セグメント作成を再開し安全に追記できること
+    #[test]
+    fn resumes_pending_rotation_on_next_append_without_writing_to_finalized_segment() {
+        let temp_dir: TempDir = TempDir::new().expect("temp dir");
+        let diag: Arc<InMemoryDiagnosticSink> = Arc::new(InMemoryDiagnosticSink::new());
+        let sink: FileJournalSink =
+            FileJournalSink::open_with_options(temp_dir.path(), 4096, diag).expect("open");
+
+        // recovery-000001.open -> recovery-000001.jsonl へ rename 済みだが次セグメント未作成の中間状態を再現。
+        fs::rename(
+            temp_dir.path().join("recovery-000001.open"),
+            temp_dir.path().join("recovery-000001.jsonl"),
+        )
+        .unwrap();
+        sink.force_pending_rotation_for_test(1, false);
+
+        let ts: JstDateTime = JstDateTime::from_ymd_hms_millis(2026, 12, 14, 23, 0, 0, 0).unwrap();
+        let env: EventEnvelope = EventEnvelope::new(
+            ts,
+            LogContext::empty(),
+            LogEvent::OperationStarted(OperationStartedPayload {
+                operation_name: "ResumedRotation".to_string(),
+            }),
+        );
+        let receipt: JournalWriteReceipt = sink
+            .append_and_sync(&env.to_json_bytes().unwrap())
+            .expect("must resume pending rotation and append");
+        assert!(receipt.rotated);
+        assert_eq!(receipt.segment_name, "recovery-000002.open");
+        assert_eq!(receipt.byte_offset, 0);
+        assert!(temp_dir.path().join("recovery-000002.open").exists());
+    }
+
+    /// 部分書込失敗時に set_len 巻き戻しが行われ、一時障害解除後の追記を JournalReader で完全に読み戻せること（#4）
+    #[test]
+    fn rolls_back_partial_write_and_recovers_cleanly_on_subsequent_append() {
+        use crate::logging::journal::{JournalReader, JournalRecord};
+        use std::sync::atomic::Ordering;
+
+        let temp_dir: TempDir = TempDir::new().expect("temp dir");
+        let diag: Arc<InMemoryDiagnosticSink> = Arc::new(InMemoryDiagnosticSink::new());
+        let sink: FileJournalSink =
+            FileJournalSink::open_with_options(temp_dir.path(), 4096, diag.clone()).expect("open");
+
+        let ts: JstDateTime = JstDateTime::from_ymd_hms_millis(2026, 12, 14, 23, 5, 0, 0).unwrap();
+        let env1: EventEnvelope = EventEnvelope::new(
+            ts,
+            LogContext::empty(),
+            LogEvent::OperationStarted(OperationStartedPayload {
+                operation_name: "BeforePartialWrite".to_string(),
+            }),
+        );
+        let env_fail: EventEnvelope = EventEnvelope::new(
+            ts,
+            LogContext::empty(),
+            LogEvent::OperationStarted(OperationStartedPayload {
+                operation_name: "PartialWriteTarget".to_string(),
+            }),
+        );
+        let env2: EventEnvelope = EventEnvelope::new(
+            ts,
+            LogContext::empty(),
+            LogEvent::OperationStarted(OperationStartedPayload {
+                operation_name: "AfterRecovery".to_string(),
+            }),
+        );
+
+        let r1: JournalWriteReceipt = sink
+            .append_and_sync(&env1.to_json_bytes().unwrap())
+            .expect("first append");
+        let size_after_first: u64 = sink.active_segment_size();
+
+        // 2 回目の追記で部分書込障害を注入 -> 開始位置へ自動ロールバックされること。
+        sink.inject_partial_write_once.store(true, Ordering::Release);
+        let err: JournalError = sink
+            .append_and_sync(&env_fail.to_json_bytes().unwrap())
+            .expect_err("partial write must fail");
+        assert_eq!(err.kind, JournalErrorKind::WriteFailed);
+        assert_eq!(err.byte_offset, Some(size_after_first));
+        assert_eq!(sink.active_segment_size(), size_after_first);
+        let disk_len: u64 = fs::metadata(temp_dir.path().join(&r1.segment_name))
+            .unwrap()
+            .len();
+        assert_eq!(
+            disk_len, size_after_first,
+            "partial fragment must be truncated back to pre-write offset"
+        );
+
+        // 一時障害解除後の 3 回目追記が成功し、JournalReader で 1 件目と 3 件目のみ完全に読み戻せること。
+        let r2: JournalWriteReceipt = sink
+            .append_and_sync(&env2.to_json_bytes().unwrap())
+            .expect("append after rollback must succeed");
+        assert_eq!(r2.byte_offset, size_after_first);
+
+        let records: Vec<JournalRecord> = JournalReader::new(temp_dir.path())
+            .read_all_strict()
+            .expect("journal must remain completely clean after partial-write rollback");
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].envelope, env1);
+        assert_eq!(records[1].envelope, env2);
+    }
+
+    /// 部分書込の巻き戻し自体にも失敗した場合は Tainted 状態へ遷移し、以後の追記と sync を拒否すること（#4）
+    #[test]
+    fn enters_tainted_state_when_partial_write_rollback_fails() {
+        use std::sync::atomic::Ordering;
+
+        let temp_dir: TempDir = TempDir::new().expect("temp dir");
+        let diag: Arc<InMemoryDiagnosticSink> = Arc::new(InMemoryDiagnosticSink::new());
+        let sink: FileJournalSink =
+            FileJournalSink::open_with_options(temp_dir.path(), 4096, diag).expect("open");
+
+        let ts: JstDateTime = JstDateTime::from_ymd_hms_millis(2026, 12, 14, 23, 6, 0, 0).unwrap();
+        let env: EventEnvelope = EventEnvelope::new(
+            ts,
+            LogContext::empty(),
+            LogEvent::OperationStarted(OperationStartedPayload {
+                operation_name: "TaintTrigger".to_string(),
+            }),
+        );
+        let payload: Vec<u8> = env.to_json_bytes().unwrap();
+
+        sink.inject_partial_write_once.store(true, Ordering::Release);
+        sink.inject_rollback_fail_once.store(true, Ordering::Release);
+        let err1: JournalError = sink
+            .append_record(&payload)
+            .expect_err("rollback failure must fail");
+        assert_eq!(err1.kind, JournalErrorKind::WriteFailed);
+        assert_eq!(sink.active_segment_name(), "<tainted>");
+
+        let err2: JournalError = sink
+            .append_record(&payload)
+            .expect_err("tainted writer must reject subsequent appends");
+        assert_eq!(err2.kind, JournalErrorKind::WriteFailed);
+        assert!(err2.message.contains("tainted"));
+
+        let err3: JournalError = sink
+            .sync()
+            .expect_err("tainted writer must reject subsequent syncs");
+        assert_eq!(err3.kind, JournalErrorKind::SyncFailed);
+        assert!(err3.message.contains("tainted"));
     }
 }

@@ -8,6 +8,7 @@
 //! - マルチスレッド並行書き込みにおける単一 Writer 直列化（レコード混線ゼロ）。
 
 use serde_json::json;
+use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
@@ -261,6 +262,106 @@ fn file_journal_sink_serializes_concurrent_writers_without_corruption() {
         .read_all_strict()
         .expect("concurrent journal must have zero corruption");
     assert_eq!(records.len(), 40);
+
+    // 40 件の期待ラベル（worker_id * 100 + item）が欠落・重複なく 1 回ずつ出現することを検証する（#19）。
+    let mut expected_seqs: BTreeSet<u64> = BTreeSet::new();
+    for worker_id in 0..8usize {
+        for item in 0..5usize {
+            expected_seqs.insert((worker_id * 100 + item) as u64);
+        }
+    }
+    let mut observed_seqs: BTreeSet<u64> = BTreeSet::new();
+    for rec in &records {
+        match &rec.envelope.body {
+            LogEvent::OperationAccepted(payload) => {
+                let seq_val: u64 = payload.normalized_command["seq"]
+                    .as_u64()
+                    .expect("seq must be u64");
+                let inserted: bool = observed_seqs.insert(seq_val);
+                assert!(inserted, "duplicate seq detected in concurrent journal: {seq_val}");
+            }
+            other => panic!("unexpected event variant: {other:?}"),
+        }
+    }
+    assert_eq!(observed_seqs, expected_seqs);
+}
+
+/// [T-08] クラッシュで末尾切断された .open を再オープン時に無改変で .unclean へ隔離し、新 .open で継続できること（案 6-2）
+#[test]
+fn quarantines_unclean_open_segment_without_modifying_bytes_and_continues_on_next_segment() {
+    let temp_dir: TempDir = TempDir::new().expect("temp dir");
+    let journal_dir: PathBuf = temp_dir.path().join("quarantine_journal");
+
+    let env1: EventEnvelope = sample_envelope(1);
+    let env2: EventEnvelope = sample_envelope(2);
+    let env3: EventEnvelope = sample_envelope(3);
+
+    // 1. 2 件書き込んだあとクローズし、末尾にクラッシュ相当の途中切断断片を付与する。
+    {
+        let sink: FileJournalSink =
+            FileJournalSink::open_default(&journal_dir).expect("open initial sink");
+        sink.append_and_sync(&env1.to_json_bytes().unwrap())
+            .unwrap();
+        sink.append_and_sync(&env2.to_json_bytes().unwrap())
+            .unwrap();
+    }
+
+    let open1_path: PathBuf = journal_dir.join("recovery-000001.open");
+    {
+        let mut f: fs::File = OpenOptions::new().append(true).open(&open1_path).unwrap();
+        f.write_all(b"128 deadbeef {\"partial_crash\":true").unwrap();
+        f.sync_all().unwrap();
+    }
+    let raw_before_reopen: Vec<u8> = fs::read(&open1_path).unwrap();
+
+    // 2. 再オープンすると recovery-000001.open は一切改変されず recovery-000001.unclean へ隔離され、
+    //    新しい recovery-000002.open が作られて正常に追記を継続できる。
+    let diag: Arc<InMemoryDiagnosticSink> = Arc::new(InMemoryDiagnosticSink::new());
+    {
+        let reopened: FileJournalSink =
+            FileJournalSink::open_with_options(&journal_dir, 64 * 1024 * 1024, diag.clone())
+                .expect("reopen must quarantine unclean segment and open next segment");
+        assert_eq!(reopened.active_segment_name(), "recovery-000002.open");
+
+        let receipt3: JournalWriteReceipt = reopened
+            .append_and_sync(&env3.to_json_bytes().unwrap())
+            .expect("append env3 to new segment");
+        assert_eq!(receipt3.segment_name, "recovery-000002.open");
+        assert_eq!(receipt3.byte_offset, 0);
+    }
+
+    // 隔離された .unclean のバイト列が元ファイルと 1 バイトも変わらないことを確認する。
+    let unclean_path: PathBuf = journal_dir.join("recovery-000001.unclean");
+    assert!(!open1_path.exists());
+    assert!(unclean_path.exists());
+    assert_eq!(fs::read(&unclean_path).unwrap(), raw_before_reopen);
+    assert!(diag
+        .snapshot()
+        .iter()
+        .any(|line: &String| line.contains("quarantined_unclean_open_segment")));
+
+    // 3. JournalReader は .unclean の存在と破損位置を必ず報告し、read_all_strict() を失敗させる。
+    let reader: JournalReader = JournalReader::new(&journal_dir);
+    let report: JournalReadReport = reader.inspect_all().expect("inspect quarantined journal");
+    assert!(!report.is_clean());
+    assert_eq!(report.records.len(), 3);
+    assert_eq!(report.records[0].envelope, env1);
+    assert_eq!(report.records[1].envelope, env2);
+    assert_eq!(report.records[2].envelope, env3);
+    assert!(report
+        .corruptions
+        .iter()
+        .any(|c| c.segment_name == "recovery-000001.unclean"
+            && c.reason.contains("quarantined .unclean")));
+    assert!(report
+        .corruptions
+        .iter()
+        .any(|c| c.segment_name == "recovery-000001.unclean" && c.byte_offset.is_some()));
+
+    let strict_err: JournalError = reader
+        .read_all_strict()
+        .expect_err("strict read must fail while .unclean exists");
+    assert_eq!(strict_err.kind, JournalErrorKind::CorruptionDetected);
 }
 
 /// [T-08] 複数 .open 共存・古い番号の .open 残留を拒否し、.jsonl のみ存在時は次番号 .open で再開できること

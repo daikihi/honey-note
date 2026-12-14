@@ -61,6 +61,12 @@ impl LogContext {
         self
     }
 
+    /// 以前の試行の `commit_seq` を消去（`None` 化）した新しいコンテキストを返す。
+    pub fn without_commit_seq(mut self) -> Self {
+        self.commit_seq = None;
+        self
+    }
+
     /// `actor_user_id` を設定した新しいコンテキストを返す。
     pub fn with_actor_user_id(mut self, actor_user_id: UserId) -> Self {
         self.actor_user_id = Some(actor_user_id);

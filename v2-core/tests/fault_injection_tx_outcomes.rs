@@ -23,8 +23,8 @@ use tempfile::TempDir;
 use v2_core::clock::{Clock, FixedJstClock, JstDateTime};
 use v2_core::domain::id::{CommitSeq, TransactionId};
 use v2_core::error::{
-    CoreError, DbOperationError, ErrorCode, JournalError, JournalErrorKind, SqliteErrorCode,
-    TransactionError, TransactionOutcome, TransactionStage,
+    CoreError, DbConstraintKind, DbOperationError, ErrorCode, JournalError, JournalErrorKind,
+    SqliteErrorCode, TransactionError, TransactionOutcome, TransactionStage,
 };
 use v2_core::logging::event::{EventEnvelope, LogEvent, OperationAcceptedPayload};
 use v2_core::logging::journal::{
@@ -223,7 +223,8 @@ async fn rollback_failure_preserves_both_original_error_and_rollback_error() {
             rollback_sqlite_code,
             rollback_message,
         }) => {
-            assert_eq!(original.error_code(), ErrorCode::JournalError);
+            let orig: Box<CoreError> = original.expect("must preserve original JournalError");
+            assert_eq!(orig.error_code(), ErrorCode::JournalError);
             assert_eq!(
                 rollback_sqlite_code.map(|c: SqliteErrorCode| c.primary_code),
                 Some(SqliteErrorCode::SQLITE_BUSY)
@@ -238,7 +239,8 @@ async fn rollback_failure_preserves_both_original_error_and_rollback_error() {
         &e.body,
         LogEvent::TransactionRollbackFailed(p)
             if p.outcome == TransactionOutcome::RollbackFailed
-                && p.original_error_code == ErrorCode::JournalError
+                && p.original_error_code == Some(ErrorCode::JournalError)
+                && p.original_error.is_some()
                 && p.rollback_sqlite_code.map(|c| c.primary_code) == Some(SqliteErrorCode::SQLITE_BUSY)
     )));
     assert!(events.iter().any(|e| matches!(
@@ -293,12 +295,17 @@ async fn failure_right_after_prepared_records_commit_uncertain() {
         .await
         .expect_err("crash before commit must return CommitFailed(Unknown)");
 
-    match err {
-        CoreError::Transaction(TransactionError::CommitFailed { outcome, .. }) => {
+    let failed_tx_id: TransactionId = match err {
+        CoreError::Transaction(TransactionError::CommitFailed {
+            transaction_id,
+            outcome,
+            ..
+        }) => {
             assert_eq!(outcome, TransactionOutcome::Unknown);
+            transaction_id.expect("CommitFailed must include transaction_id for reconciliation")
         }
         other => panic!("expected CommitFailed(Unknown), got {other:?}"),
-    }
+    };
 
     // RecoveryJournal には prepared + commit_uncertain があり、commit_observed は存在しない。
     let reader: JournalReader = JournalReader::new(journal_dir.path());
@@ -311,6 +318,8 @@ async fn failure_right_after_prepared_records_commit_uncertain() {
         names,
         vec!["transaction.prepared", "transaction.commit_uncertain"]
     );
+    assert_eq!(records[0].envelope.context.transaction_id, Some(failed_tx_id));
+    assert_eq!(records[1].envelope.context.transaction_id, Some(failed_tx_id));
 
     let user_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
         .fetch_one(&db.pool)
@@ -363,24 +372,30 @@ async fn failure_right_after_sqlite_commit_reports_unknown_while_db_is_committed
         .await
         .expect_err("crash after commit must report CommitFailed(Unknown)");
 
-    match err {
-        CoreError::Transaction(TransactionError::CommitFailed { outcome, .. }) => {
+    let failed_tx_id: TransactionId = match err {
+        CoreError::Transaction(TransactionError::CommitFailed {
+            transaction_id,
+            outcome,
+            ..
+        }) => {
             assert_eq!(outcome, TransactionOutcome::Unknown);
+            transaction_id.expect("CommitFailed must include transaction_id for reconciliation")
         }
         other => panic!("expected CommitFailed(Unknown), got {other:?}"),
-    }
+    };
 
     // DB には実際に COMMIT されている（照合で db_transactions.transaction_id が確認できる状態）。
     let user_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
         .fetch_one(&db.pool)
         .await
         .unwrap();
-    let tx_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM db_transactions")
-        .fetch_one(&db.pool)
-        .await
-        .unwrap();
+    let committed_tx_id: String =
+        sqlx::query_scalar("SELECT transaction_id FROM db_transactions LIMIT 1")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(user_count, 1);
-    assert_eq!(tx_count, 1);
+    assert_eq!(committed_tx_id, failed_tx_id.to_string());
 
     let reader: JournalReader = JournalReader::new(journal_dir.path());
     let records: Vec<JournalRecord> = reader.read_all_strict().expect("clean journal");
@@ -422,8 +437,11 @@ async fn begin_immediate_lock_contention_returns_begin_failed_with_sqlite_busy()
         journal,
     );
 
+    // 呼び出し元から古い commit_seq が渡されていても、BEGIN 失敗ログには持ち越さないこと（#12）。
+    let stale_ctx: LogContext =
+        LogContext::empty().with_commit_seq(CommitSeq::new(999).unwrap());
     let err: CoreError = manager
-        .execute_write("ContendedWrite", LogContext::empty(), |_wtx| {
+        .execute_write("ContendedWrite", stale_ctx, |_wtx| {
             Box::pin(async { Ok(WriteAction::Commit(())) })
         })
         .await
@@ -438,13 +456,16 @@ async fn begin_immediate_lock_contention_returns_begin_failed_with_sqlite_busy()
     }
 
     let events: Vec<EventEnvelope> = op_logger.snapshot();
-    assert!(events.iter().any(|e| matches!(
-        &e.body,
-        LogEvent::TransactionFailed(p)
-            if p.stage == TransactionStage::Begin
-                && p.outcome == TransactionOutcome::NotStarted
-                && p.sqlite_code.map(|c| c.primary_code) == Some(SqliteErrorCode::SQLITE_BUSY)
-    )));
+    assert!(events.iter().any(|e| {
+        e.context.commit_seq.is_none()
+            && matches!(
+                &e.body,
+                LogEvent::TransactionFailed(p)
+                    if p.stage == TransactionStage::Begin
+                        && p.outcome == TransactionOutcome::NotStarted
+                        && p.sqlite_code.map(|c| c.primary_code) == Some(SqliteErrorCode::SQLITE_BUSY)
+            )
+    }));
 
     lock_tx.rollback().await.unwrap();
 }
@@ -490,8 +511,16 @@ async fn commit_observed_sync_failure_reports_unknown_and_emits_diagnostic() {
         .expect_err("commit_observed sync failure must report CommitFailed(Unknown)");
 
     match err {
-        CoreError::Transaction(TransactionError::CommitFailed { outcome, .. }) => {
+        CoreError::Transaction(TransactionError::CommitFailed {
+            transaction_id,
+            outcome,
+            ..
+        }) => {
             assert_eq!(outcome, TransactionOutcome::Unknown);
+            assert!(
+                transaction_id.is_some(),
+                "CommitFailed must preserve transaction_id"
+            );
         }
         other => panic!("expected CommitFailed(Unknown), got {other:?}"),
     }
@@ -634,4 +663,164 @@ async fn record_operation_accepted_journal_failure_returns_error_and_emits_diagn
         .snapshot()
         .iter()
         .any(|line: &String| line.contains("record_operation_accepted")));
+}
+
+/// [T-09] NoChange 終了時のクリーンアップ Rollback 失敗では original = None の RollbackFailed を返すこと（#16）
+#[tokio::test]
+async fn no_change_cleanup_rollback_failure_reports_none_original_error() {
+    let db: TestDb = TestDb::new().await;
+    let clock: Arc<FixedJstClock> = build_clock();
+    let op_logger: Arc<InMemoryOperationLogger> = Arc::new(InMemoryOperationLogger::new());
+    let fault_journal: Arc<FaultJournalSink> = Arc::new(FaultJournalSink::new());
+    let injector: Arc<ScriptedFaultInjector> = Arc::new(ScriptedFaultInjector {
+        fail_before_rollback: true,
+        fail_before_commit: false,
+        fail_after_commit: false,
+    });
+
+    let manager: TransactionManager = TransactionManager::new(
+        db.pool.clone(),
+        clock,
+        op_logger.clone(),
+        fault_journal,
+    )
+    .with_fault_injector(injector);
+
+    let err: CoreError = manager
+        .execute_write("NoChangeRollbackFail", LogContext::empty(), |_wtx| {
+            Box::pin(async move { Ok(WriteAction::NoChange(())) })
+        })
+        .await
+        .expect_err("cleanup rollback failure must return RollbackFailed");
+
+    match err {
+        CoreError::Transaction(TransactionError::RollbackFailed {
+            original,
+            rollback_sqlite_code,
+            ..
+        }) => {
+            assert!(
+                original.is_none(),
+                "standalone NoChange cleanup rollback failure must not fabricate an original error"
+            );
+            assert_eq!(
+                rollback_sqlite_code.map(|c: SqliteErrorCode| c.primary_code),
+                Some(SqliteErrorCode::SQLITE_BUSY)
+            );
+        }
+        other => panic!("expected RollbackFailed(original: None), got {other:?}"),
+    }
+
+    let events: Vec<EventEnvelope> = op_logger.snapshot();
+    assert!(events.iter().any(|e| matches!(
+        &e.body,
+        LogEvent::TransactionRollbackFailed(p)
+            if p.outcome == TransactionOutcome::RollbackFailed
+                && p.original_error_code.is_none()
+                && p.original_error.is_none()
+    )));
+}
+
+/// [T-09] INSERT OR ROLLBACK で SQLite が自動ロールバックした場合でも元の制約違反エラーを返し、接続不整合を破棄して後続書込を継続できること（#15）
+#[tokio::test]
+async fn insert_or_rollback_returns_original_constraint_error_and_discards_desynced_conn() {
+    let db: TestDb = TestDb::new().await;
+    let journal_dir: TempDir = TempDir::new().expect("journal dir");
+    let journal: Arc<FileJournalSink> =
+        Arc::new(FileJournalSink::open_default(journal_dir.path()).expect("open journal"));
+    let op_logger: Arc<InMemoryOperationLogger> = Arc::new(InMemoryOperationLogger::new());
+    let clock: Arc<FixedJstClock> = build_clock();
+    let ts_str: String = clock.now().to_rfc3339_millis();
+
+    // 1 接続プールを使い、接続破棄後にクリーンな新接続で後続トランザクションが通ることを厳密に検証する。
+    let single_cfg: V2SqliteConfig = V2SqliteConfig::new(db.db_path()).with_max_connections(1);
+    let single_pool: SqlitePool = connect_pool(&single_cfg).await.unwrap();
+
+    let manager: TransactionManager = TransactionManager::new(
+        single_pool,
+        clock,
+        op_logger.clone(),
+        journal,
+    );
+
+    // 先行ユーザーを 1 件登録しておく。
+    manager
+        .execute_write("SeedUser", LogContext::empty(), |wtx| {
+            let ts_owned: String = ts_str.clone();
+            Box::pin(async move {
+                sqlx::query(
+                    "INSERT INTO users (username, email_hash, password_hash, created_at, updated_at) \
+                     VALUES ('dup_user', 'dup_e', 'secret_pw_hash', ?, ?)",
+                )
+                .bind(&ts_owned)
+                .bind(&ts_owned)
+                .execute(wtx.conn())
+                .await
+                .map_err(CoreError::from_sqlx)?;
+                Ok(WriteAction::Commit(()))
+            })
+        })
+        .await
+        .expect("seed user");
+
+    // 運用ログでは password_hash がマスクされ、RecoveryJournal には復元に不可欠な完全値が残ること（#9）。
+    let op_events_json: String = serde_json::to_string(&op_logger.snapshot()).unwrap();
+    assert!(!op_events_json.contains("secret_pw_hash"));
+    assert!(op_events_json.contains("[REDACTED]"));
+    let journal_records: Vec<JournalRecord> = JournalReader::new(journal_dir.path())
+        .read_all_strict()
+        .expect("read journal");
+    let journal_json: String = serde_json::to_string(&journal_records[0].envelope).unwrap();
+    assert!(
+        journal_json.contains("secret_pw_hash"),
+        "RecoveryJournal must keep unredacted DB column values for restoration"
+    );
+
+    // INSERT OR ROLLBACK で UNIQUE 違反を起こし、SQLite 側だけ先に自動ロールバックされた状態を発生させる。
+    let err: CoreError = manager
+        .execute_write("InsertOrRollbackDup", LogContext::empty(), |wtx| {
+            let ts_owned: String = ts_str.clone();
+            Box::pin(async move {
+                sqlx::query(
+                    "INSERT OR ROLLBACK INTO users (username, email_hash, password_hash, created_at, updated_at) \
+                     VALUES ('dup_user', 'other_e', 'other_p', ?, ?)",
+                )
+                .bind(&ts_owned)
+                .bind(&ts_owned)
+                .execute(wtx.conn())
+                .await
+                .map_err(CoreError::from_sqlx)?;
+                Ok(WriteAction::Commit(()))
+            })
+        })
+        .await
+        .expect_err("UNIQUE violation with INSERT OR ROLLBACK must return DbConstraint");
+
+    match err {
+        CoreError::DbConstraint(c) => assert_eq!(c.kind, DbConstraintKind::Unique),
+        other => panic!(
+            "must preserve original DbConstraint(Unique) instead of RollbackFailed, got {other:?}"
+        ),
+    }
+
+    // 破損した 1 接続は破棄され、直後の別トランザクションがクリーンに成功すること。
+    let next_res: WriteExecutionResult<()> = manager
+        .execute_write("AfterDesyncWrite", LogContext::empty(), |wtx| {
+            let ts_owned: String = ts_str.clone();
+            Box::pin(async move {
+                sqlx::query(
+                    "INSERT INTO users (username, email_hash, password_hash, created_at, updated_at) \
+                     VALUES ('fresh_user', 'fresh_e', 'fresh_p', ?, ?)",
+                )
+                .bind(&ts_owned)
+                .bind(&ts_owned)
+                .execute(wtx.conn())
+                .await
+                .map_err(CoreError::from_sqlx)?;
+                Ok(WriteAction::Commit(()))
+            })
+        })
+        .await
+        .expect("subsequent write after discarding desynced connection must succeed");
+    assert_eq!(next_res.outcome, TransactionOutcome::Committed);
 }

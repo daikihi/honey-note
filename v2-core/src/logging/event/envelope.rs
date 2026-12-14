@@ -10,7 +10,22 @@ use crate::clock::JstDateTime;
 use crate::logging::context::LogContext;
 use crate::logging::event::log_event::LogEvent;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use uuid::Uuid;
+
+/// 運用ログ（`application.jsonl`）出力時に値を強制マスクする機密キー名一覧。
+const REDACTED_MARKER: &str = "[REDACTED]";
+const SENSITIVE_FIELD_KEYS: &[&str] = &[
+    "password",
+    "password_hash",
+    "email_hash",
+    "session_token",
+    "access_token",
+    "refresh_token",
+    "authorization",
+    "cookie",
+    "secret",
+];
 
 /// 現行のイベントスキーマバージョン。
 pub const CURRENT_EVENT_VERSION: u32 = 1;
@@ -81,6 +96,57 @@ impl EventEnvelope {
     /// UTF-8 JSON バイト列からデシリアライズする。
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, serde_json::Error> {
         serde_json::from_slice(bytes)
+    }
+
+    /// 運用ログ（`application.jsonl`）出力向けに、`password_hash` などの機密項目を
+    /// 強制的に `"[REDACTED]"` へ上書きした複製を返す。
+    ///
+    /// - `RecoveryJournal` には DB 復元のための完全データを残しつつ、
+    ///   `OperationLogger` への機密流出を構造的に防止する（設計仕様 §10）。
+    pub fn redacted_for_operation_log(&self) -> Self {
+        let mut cloned: Self = self.clone();
+        match &mut cloned.body {
+            LogEvent::TransactionPrepared(payload) => {
+                for change in &mut payload.changes {
+                    redact_json_value(&mut change.record_key);
+                    if let Some(ref mut before) = change.before {
+                        redact_json_value(before);
+                    }
+                    if let Some(ref mut after) = change.after {
+                        redact_json_value(after);
+                    }
+                }
+            }
+            LogEvent::OperationAccepted(payload) => {
+                redact_json_value(&mut payload.normalized_command);
+            }
+            _ => {}
+        }
+        cloned
+    }
+}
+
+fn redact_json_value(val: &mut Value) {
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                let lower: String = k.to_ascii_lowercase();
+                if SENSITIVE_FIELD_KEYS
+                    .iter()
+                    .any(|sensitive: &&str| lower == *sensitive)
+                {
+                    *v = Value::String(REDACTED_MARKER.to_string());
+                } else {
+                    redact_json_value(v);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                redact_json_value(item);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -189,8 +255,8 @@ mod tests {
             LogEvent::TransactionRollbackFailed(TransactionRollbackFailedPayload {
                 transaction_id: tx_id,
                 outcome: TransactionOutcome::RollbackFailed,
-                original_error_code: ErrorCode::JournalError,
-                original_error: "disk full".to_string(),
+                original_error_code: Some(ErrorCode::JournalError),
+                original_error: Some("disk full".to_string()),
                 rollback_sqlite_code: SqliteErrorCode::from_code_str("5"),
                 rollback_error: "busy during rollback".to_string(),
             }),

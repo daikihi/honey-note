@@ -54,17 +54,17 @@ pub struct TransactionRolledBackPayload {
     pub reason: String,
 }
 
-/// `transaction.rollback_failed` イベントの Payload（元エラー＋Rollback エラー双方を保持）。
+/// `transaction.rollback_failed` イベントの Payload（元エラー有無＋Rollback エラーを保持）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransactionRollbackFailedPayload {
     /// 対象トランザクション ID。
     pub transaction_id: TransactionId,
     /// トランザクション最終観測結果（`TransactionOutcome::RollbackFailed`）。
     pub outcome: TransactionOutcome,
-    /// Rollback を引き起こした元エラーの分類。
-    pub original_error_code: ErrorCode,
-    /// 元エラーの詳細メッセージ。
-    pub original_error: String,
+    /// Rollback を引き起こした元エラーの分類（先行エラーがない `NoChange` クリーンアップ時は `None`）。
+    pub original_error_code: Option<ErrorCode>,
+    /// 元エラーの詳細メッセージ（先行エラーがない場合は `None`）。
+    pub original_error: Option<String>,
     /// Rollback 実行時の SQLite 数値エラーコード（取得できた場合のみ）。
     pub rollback_sqlite_code: Option<SqliteErrorCode>,
     /// Rollback 失敗時の詳細メッセージ。

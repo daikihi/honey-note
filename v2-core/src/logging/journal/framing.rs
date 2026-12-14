@@ -195,6 +195,15 @@ pub fn decode_next_frame(
         ));
     }
 
+    if payload_bytes.contains(&b'\r') {
+        return Err(JournalError::new(
+            JournalErrorKind::CorruptionDetected,
+            Some(segment_name.to_string()),
+            Some(frame_offset_u64),
+            "frame payload contains raw CR byte",
+        ));
+    }
+
     let actual_digest: [u8; 32] = Sha256::digest(payload_bytes).into();
     let actual_hex: String = hex::encode(actual_digest);
     if actual_hex != sha_str {
@@ -321,5 +330,28 @@ mod tests {
             decode_next_frame("seg.jsonl", &non_utf8, 0).expect_err("non-utf8 payload must fail");
         assert_eq!(utf8_err.kind, JournalErrorKind::CorruptionDetected);
         assert!(utf8_err.message.contains("UTF-8"));
+
+        // 4. 宣言長・SHA-256 が一致していてもペイロード内に生 CR (\r) が含まれていれば拒否
+        use sha2::Digest;
+        let raw_cr_payload: &[u8] = b"{}\r";
+        let raw_cr_digest: [u8; 32] = sha2::Sha256::digest(raw_cr_payload).into();
+        let raw_cr_sha: String = hex::encode(raw_cr_digest);
+        let mut raw_cr_frame: Vec<u8> = format!("{} {} ", raw_cr_payload.len(), raw_cr_sha).into_bytes();
+        raw_cr_frame.extend_from_slice(raw_cr_payload);
+        raw_cr_frame.push(b'\n');
+        let cr_err: JournalError =
+            decode_next_frame("seg.jsonl", &raw_cr_frame, 0).expect_err("raw CR must fail");
+        assert_eq!(cr_err.kind, JournalErrorKind::CorruptionDetected);
+        assert_eq!(cr_err.byte_offset, Some(0));
+        assert!(cr_err.message.contains("CR"));
+
+        // 5. JSON 文字列内でエスケープされた \\r は引き続き受理する
+        let escaped_cr_payload: &[u8] = br#"{"note":"a\rb"}"#;
+        let escaped_frame: Vec<u8> = encode_frame(escaped_cr_payload).expect("escaped \\r ok");
+        let decoded_escaped: DecodedJournalFrame =
+            decode_next_frame("seg.jsonl", &escaped_frame, 0)
+                .expect("decode ok")
+                .expect("some frame");
+        assert_eq!(decoded_escaped.payload_utf8_json, escaped_cr_payload);
     }
 }
