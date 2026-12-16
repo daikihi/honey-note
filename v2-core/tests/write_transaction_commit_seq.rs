@@ -23,7 +23,8 @@ use v2_core::logging::event::{EventEnvelope, LogEvent, OperationAcceptedPayload}
 use v2_core::logging::journal::{FileJournalSink, JournalReader, JournalRecord};
 use v2_core::logging::{InMemoryOperationLogger, LogContext};
 use v2_core::persistence::{
-    DbChangeOp, TransactionManager, WriteAction, WriteExecutionResult, WriteTransaction,
+    connect_pool, DbChangeOp, TransactionManager, V2SqliteConfig, WriteAction,
+    WriteExecutionResult, WriteTransaction,
 };
 
 fn build_fixed_clock() -> Arc<FixedJstClock> {
@@ -798,6 +799,111 @@ async fn rejects_dirty_change_buffer_at_start_and_no_change_after_ensure_commit_
         .await
         .expect_err("dirty tx_change_buffer at start must fail");
     assert_eq!(dirty_err.error_code(), ErrorCode::DataIntegrityError);
+}
+
+/// [T-07] コールバックが直接 COMMIT をワーカーへ送信した直後に Future がキャンセルされても、
+/// 降格 authorizer が COMMIT を拒否し SQLx の ROLLBACK 後に接続が正常再利用できること（#17）
+#[tokio::test]
+async fn blocks_queued_direct_commit_even_when_execute_write_future_is_cancelled() {
+    use sqlx::SqlitePool;
+    use std::time::Duration;
+
+    let db: TestDb = TestDb::new().await;
+    let journal_dir: TempDir = TempDir::new().expect("journal temp dir");
+    let journal: Arc<FileJournalSink> =
+        Arc::new(FileJournalSink::open_default(journal_dir.path()).expect("open journal"));
+    let op_logger: Arc<InMemoryOperationLogger> = Arc::new(InMemoryOperationLogger::new());
+    let clock: Arc<FixedJstClock> = build_fixed_clock();
+    let ts_str: String = clock.now_rfc3339_millis();
+
+    // 同一接続の再利用・after_release 解除まで厳密に検証するため 1 接続プールを使用する。
+    let single_cfg: V2SqliteConfig = V2SqliteConfig::new(db.db_path()).with_max_connections(1);
+    let single_pool: SqlitePool = connect_pool(&single_cfg).await.expect("connect pool");
+
+    let manager: TransactionManager = TransactionManager::new(
+        single_pool.clone(),
+        clock,
+        op_logger,
+        journal,
+    );
+
+    let insert_completed: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+    let insert_flag: Arc<AtomicBool> = Arc::clone(&insert_completed);
+
+    // INSERT 完了後に、重い再帰 CTE の末尾へ "; COMMIT;" を続けた単一実行をワーカーへ投げ、
+    // ワーカーが COMMIT へ到達する前にタイムアウトで execute_write Future をキャンセル（Drop）する。
+    let exec_fut = manager.execute_write("CancelledDirectCommit", LogContext::empty(), move |wtx| {
+        let t: String = ts_str.clone();
+        let flag: Arc<AtomicBool> = Arc::clone(&insert_flag);
+        Box::pin(async move {
+            sqlx::query(
+                "INSERT INTO users (username, email_hash, password_hash, created_at, updated_at) \
+                 VALUES ('cancel_commit_u', 'cc_e', 'cc_p', ?, ?)",
+            )
+            .bind(&t)
+            .bind(&t)
+            .execute(wtx.conn())
+            .await
+            .map_err(CoreError::from_sqlx)?;
+            flag.store(true, Ordering::Release);
+
+            // SQLite ワーカーが CTE を数十 ms 計算している間に Future が Drop される。
+            // Drop 後も COMMIT は DenyExceptRollback により SQLITE_AUTH で拒否される必要がある。
+            sqlx::Executor::execute(
+                wtx.conn(),
+                "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 350000) \
+                 SELECT COUNT(*) FROM cnt; COMMIT;",
+            )
+            .await
+            .map_err(CoreError::from_sqlx)?;
+
+            Ok(WriteAction::Commit(()))
+        })
+    });
+
+    let mut pinned = Box::pin(exec_fut);
+    // INSERT 完了を待ってから即座にキャンセルするため、短いポーリング間隔で待機する。
+    let deadline: tokio::time::Instant = tokio::time::Instant::now() + Duration::from_secs(5);
+    let cancelled: bool = loop {
+        if insert_completed.load(Ordering::Acquire) {
+            // multi-statement SQL が SQLx ワーカーへ送信されるまで短く進めてから即座に Drop する。
+            let _ = tokio::time::timeout(Duration::from_millis(5), &mut pinned).await;
+            drop(pinned);
+            break true;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for INSERT before cancellation"
+        );
+        match tokio::time::timeout(Duration::from_millis(2), &mut pinned).await {
+            Ok(res) => panic!("expected cancellation during slow CTE + COMMIT, got {res:?}"),
+            Err(_) => continue,
+        }
+    };
+    assert!(cancelled);
+
+    // 同じ 1 接続プールの接続を取得できれば、ワーカー上の CTE・COMMIT 拒否・SQLx ROLLBACK・
+    // after_release による authorizer 解除まですべて完了している。
+    let user_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+        .fetch_one(&single_pool)
+        .await
+        .expect("query after cancelled direct commit");
+    assert_eq!(
+        user_count, 0,
+        "queued direct COMMIT must NOT commit after execute_write future cancellation"
+    );
+
+    // after_release で authorizer が完全解除されているため、通常の pool.begin() -> commit() も成功すること。
+    let mut raw_tx: sqlx::Transaction<'_, sqlx::Sqlite> =
+        single_pool.begin().await.expect("begin after release");
+    sqlx::query("SELECT 1")
+        .execute(&mut *raw_tx)
+        .await
+        .expect("select in raw tx");
+    raw_tx
+        .commit()
+        .await
+        .expect("raw commit on recycled connection must succeed after after_release");
 }
 
 trait ClockExt {

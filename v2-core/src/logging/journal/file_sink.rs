@@ -21,13 +21,13 @@ use crate::logging::journal::sink::{
 };
 use serde_json::json;
 use std::collections::HashSet;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
 /// 同一プロセス内での二重オープンを防ぐアクティブジャーナルディレクトリ集合。
 static ACTIVE_JOURNAL_DIRS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
@@ -289,11 +289,12 @@ impl FileJournalSink {
             }
 
             // 既存 .open の全フレーム整合性を検証する。
-            // 途中切断・破損が見つかった場合は元ファイルを無改変のまま .unclean へ隔離し、
-            // 新規 .open（連番 +1）へ安全に切り替える（案 6-2）。
+            // 途中切断・破損（CorruptionDetected）が見つかった場合のみ元ファイルを無改変のまま
+            // .unclean へ隔離し、新規 .open（連番 +1）へ安全に切り替える（案 6-2）。
+            // 権限不足や一時 I/O 障害（Io 等）は破損と誤認せず、そのままオープン失敗として返す。
             match validate_open_segment_frames(&seg_name, &open_path) {
                 Ok(()) => open_existing_segment(open_seq, seg_name, open_path, &*diagnostic_sink)?,
-                Err(corrupt_err) => {
+                Err(corrupt_err) if corrupt_err.kind == JournalErrorKind::CorruptionDetected => {
                     quarantine_unclean_segment(
                         &dir_path,
                         open_seq,
@@ -304,6 +305,10 @@ impl FileJournalSink {
                     )?;
                     let next_seq: u64 = open_seq.saturating_add(1);
                     create_new_segment(&dir_path, next_seq, &*diagnostic_sink)?
+                }
+                Err(io_err) => {
+                    emit_diagnostic(&*diagnostic_sink, "validate_open_segment", &io_err);
+                    return Err(io_err);
                 }
             }
         } else {
@@ -737,8 +742,13 @@ fn create_dir_all_durable(
 ) -> Result<(), JournalError> {
     let mut missing: Vec<PathBuf> = Vec::new();
     let mut cur: Option<&Path> = Some(target_dir);
+    let mut first_existing: Option<PathBuf> = None;
     while let Some(p) = cur {
-        if p.as_os_str().is_empty() || p.exists() {
+        if p.as_os_str().is_empty() {
+            break;
+        }
+        if p.exists() {
+            first_existing = Some(p.to_path_buf());
             break;
         }
         missing.push(p.to_path_buf());
@@ -746,8 +756,22 @@ fn create_dir_all_durable(
     }
     missing.reverse();
 
+    // 前回の作成直後に親ディレクトリ fsync が失敗／クラッシュしていた再試行経路でも
+    // 耐久化を漏らさないよう、最下位の既存ディレクトリの親エントリを必ず同期する。
+    if let Some(ref existing) = first_existing {
+        if let Some(parent_dir) = existing.parent() {
+            if !parent_dir.as_os_str().is_empty() {
+                let existing_label: String = existing.display().to_string();
+                fsync_dir(parent_dir, &existing_label, diagnostic_sink)?;
+            }
+        }
+    }
+
     for dir in missing {
-        fs::create_dir(&dir).map_err(|err| {
+        let mut builder: DirBuilder = DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(0o700);
+        builder.create(&dir).map_err(|err| {
             let je: JournalError = JournalError::new(
                 JournalErrorKind::Io,
                 Some(dir.display().to_string()),
@@ -911,11 +935,50 @@ fn create_new_segment(
     })
 }
 
+#[cfg(test)]
+#[derive(Default)]
+struct FsyncDirTestHook {
+    recorded_calls: Vec<(PathBuf, String)>,
+    fail_when_label_ends_with: Option<String>,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static FSYNC_DIR_TEST_HOOK: std::cell::RefCell<FsyncDirTestHook> =
+        std::cell::RefCell::new(FsyncDirTestHook::default());
+}
+
 fn fsync_dir(
     dir_path: &Path,
     segment_name: &str,
     diagnostic_sink: &dyn JournalDiagnosticSink,
 ) -> Result<(), JournalError> {
+    #[cfg(test)]
+    {
+        let should_fail: bool = FSYNC_DIR_TEST_HOOK.with(|cell| {
+            let mut hook = cell.borrow_mut();
+            hook.recorded_calls
+                .push((dir_path.to_path_buf(), segment_name.to_string()));
+            if let Some(ref suffix) = hook.fail_when_label_ends_with {
+                if segment_name.ends_with(suffix.as_str()) {
+                    hook.fail_when_label_ends_with = None;
+                    return true;
+                }
+            }
+            false
+        });
+        if should_fail {
+            let je: JournalError = JournalError::new(
+                JournalErrorKind::SyncFailed,
+                Some(segment_name.to_string()),
+                None,
+                "injected fsync_dir failure",
+            );
+            emit_diagnostic(diagnostic_sink, "fsync_dir", &je);
+            return Err(je);
+        }
+    }
+
     let dir_file: File = File::open(dir_path).map_err(|err| {
         let je: JournalError = JournalError::new(
             JournalErrorKind::SyncFailed,
@@ -1223,5 +1286,186 @@ mod tests {
             .expect_err("tainted writer must reject subsequent syncs");
         assert_eq!(err3.kind, JournalErrorKind::SyncFailed);
         assert!(err3.message.contains("tainted"));
+    }
+
+    /// 新規作成時の親ディレクトリ fsync 失敗後に再オープンしても、既存ディレクトリの親 fsync が確実に実行されること（#2）
+    #[test]
+    fn resyncs_parent_directory_when_reopening_after_initial_parent_fsync_failure() {
+        use super::{FsyncDirTestHook, FSYNC_DIR_TEST_HOOK};
+        use crate::logging::journal::{JournalReader, JournalRecord};
+
+        let temp_dir: TempDir = TempDir::new().expect("temp dir");
+        let nested_dir: std::path::PathBuf = temp_dir.path().join("nested_a").join("nested_b");
+        let diag: Arc<InMemoryDiagnosticSink> = Arc::new(InMemoryDiagnosticSink::new());
+
+        // 1 回目のオープンで nested_a 作成直後の親（temp_dir）fsync を失敗させる。
+        FSYNC_DIR_TEST_HOOK.with(|cell| {
+            *cell.borrow_mut() = FsyncDirTestHook {
+                recorded_calls: Vec::new(),
+                fail_when_label_ends_with: Some("nested_a".to_string()),
+            };
+        });
+        let first_err: JournalError =
+            match FileJournalSink::open_with_options(&nested_dir, 4096, diag.clone()) {
+                Ok(_) => panic!("initial parent fsync failure must fail open"),
+                Err(e) => e,
+            };
+        assert_eq!(first_err.kind, JournalErrorKind::SyncFailed);
+        assert!(temp_dir.path().join("nested_a").exists());
+        assert!(!nested_dir.exists());
+
+        // 2 回目のオープンでは nested_a が既に存在するが、その親 temp_dir の fsync も再実行されること。
+        FSYNC_DIR_TEST_HOOK.with(|cell| {
+            *cell.borrow_mut() = FsyncDirTestHook::default();
+        });
+        let sink: FileJournalSink =
+            FileJournalSink::open_with_options(&nested_dir, 4096, diag).expect("reopen must succeed");
+        let calls: Vec<(std::path::PathBuf, String)> =
+            FSYNC_DIR_TEST_HOOK.with(|cell| cell.borrow().recorded_calls.clone());
+        assert!(
+            calls
+                .iter()
+                .any(|(dir, label)| dir == temp_dir.path() && label.ends_with("nested_a")),
+            "reopen must resync parent of pre-existing nested_a, calls={calls:?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|(dir, label)| dir == &temp_dir.path().join("nested_a")
+                    && label.ends_with("nested_b")),
+            "reopen must sync parent of newly created nested_b, calls={calls:?}"
+        );
+
+        let ts: JstDateTime = JstDateTime::from_ymd_hms_millis(2026, 12, 16, 19, 0, 0, 0).unwrap();
+        let env: EventEnvelope = EventEnvelope::new(
+            ts,
+            LogContext::empty(),
+            LogEvent::OperationStarted(OperationStartedPayload {
+                operation_name: "AfterParentFsyncRetry".to_string(),
+            }),
+        );
+        sink.append_and_sync(&env.to_json_bytes().unwrap())
+            .expect("append after retry");
+        let records: Vec<JournalRecord> = JournalReader::new(&nested_dir)
+            .read_all_strict()
+            .expect("clean journal");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].envelope, env);
+    }
+
+    /// ローテーションで新 .open 作成直後の fsync_dir が失敗しても PendingRotation から再開し正常に追記できること（#5）
+    #[test]
+    fn resumes_rotation_after_injected_fsync_dir_failure_on_new_open_segment() {
+        use super::{FsyncDirTestHook, FSYNC_DIR_TEST_HOOK};
+        use crate::logging::journal::{JournalReader, JournalRecord};
+
+        let temp_dir: TempDir = TempDir::new().expect("temp dir");
+        let diag: Arc<InMemoryDiagnosticSink> = Arc::new(InMemoryDiagnosticSink::new());
+        let ts: JstDateTime = JstDateTime::from_ymd_hms_millis(2026, 12, 16, 19, 5, 0, 0).unwrap();
+
+        let env1: EventEnvelope = EventEnvelope::new(
+            ts,
+            LogContext::empty(),
+            LogEvent::OperationStarted(OperationStartedPayload {
+                operation_name: "Seg1Record".to_string(),
+            }),
+        );
+        let env2: EventEnvelope = EventEnvelope::new(
+            ts,
+            LogContext::empty(),
+            LogEvent::OperationStarted(OperationStartedPayload {
+                operation_name: "Seg2Record".to_string(),
+            }),
+        );
+
+        // 1 件目で閾値近くに到達し、2 件目で確実にローテーションするサイズを設定する。
+        let p1: Vec<u8> = env1.to_json_bytes().unwrap();
+        let p2: Vec<u8> = env2.to_json_bytes().unwrap();
+        let threshold: u64 = (p1.len() + 80) as u64;
+
+        let sink: FileJournalSink =
+            FileJournalSink::open_with_options(temp_dir.path(), threshold, diag).expect("open");
+        sink.append_and_sync(&p1).expect("first record");
+
+        // ローテーションで recovery-000002.open を新規作成した直後の fsync_dir だけ失敗させる。
+        FSYNC_DIR_TEST_HOOK.with(|cell| {
+            *cell.borrow_mut() = FsyncDirTestHook {
+                recorded_calls: Vec::new(),
+                fail_when_label_ends_with: Some("recovery-000002.open".to_string()),
+            };
+        });
+        let rot_err: JournalError = sink
+            .append_and_sync(&p2)
+            .expect_err("injected fsync_dir failure on new .open must fail");
+        assert_eq!(rot_err.kind, JournalErrorKind::SyncFailed);
+        assert!(temp_dir.path().join("recovery-000001.jsonl").exists());
+        assert!(temp_dir.path().join("recovery-000002.open").exists());
+
+        // 障害解除後の再試行で既存の空 recovery-000002.open を引き継ぎ、追記・読戻しが成功すること。
+        FSYNC_DIR_TEST_HOOK.with(|cell| {
+            *cell.borrow_mut() = FsyncDirTestHook::default();
+        });
+        let receipt: JournalWriteReceipt = sink
+            .append_and_sync(&p2)
+            .expect("retry must resume pending rotation cleanly");
+        assert!(receipt.rotated);
+        assert_eq!(receipt.segment_name, "recovery-000002.open");
+        assert_eq!(receipt.byte_offset, 0);
+
+        let records: Vec<JournalRecord> = JournalReader::new(temp_dir.path())
+            .read_all_strict()
+            .expect("clean journal across rotated segments");
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].envelope, env1);
+        assert_eq!(records[1].envelope, env2);
+    }
+
+    /// 既存 .open の検証で Io エラー（読取不可等）が発生した場合は .unclean へ隔離せずオープン失敗にすること（#6別件）
+    #[cfg(unix)]
+    #[test]
+    fn fails_open_without_quarantining_when_existing_open_segment_has_io_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir: TempDir = TempDir::new().expect("temp dir");
+        let diag: Arc<InMemoryDiagnosticSink> = Arc::new(InMemoryDiagnosticSink::new());
+        let ts: JstDateTime = JstDateTime::from_ymd_hms_millis(2026, 12, 16, 19, 10, 0, 0).unwrap();
+        let env: EventEnvelope = EventEnvelope::new(
+            ts,
+            LogContext::empty(),
+            LogEvent::OperationStarted(OperationStartedPayload {
+                operation_name: "UnreadableOpen".to_string(),
+            }),
+        );
+
+        {
+            let sink: FileJournalSink =
+                FileJournalSink::open_with_options(temp_dir.path(), 4096, diag.clone())
+                    .expect("open");
+            sink.append_and_sync(&env.to_json_bytes().unwrap())
+                .expect("write");
+        }
+
+        let open_path: std::path::PathBuf = temp_dir.path().join("recovery-000001.open");
+        fs::set_permissions(&open_path, fs::Permissions::from_mode(0o000)).unwrap();
+
+        // root 実行環境では chmod 000 でも読める場合があるため、実際に読取失敗する場合のみ検証する。
+        let actually_unreadable: bool = fs::read(&open_path).is_err();
+        if actually_unreadable {
+            let err: JournalError =
+                match FileJournalSink::open_with_options(temp_dir.path(), 4096, diag) {
+                    Ok(_) => panic!("Io error on existing .open must fail open"),
+                    Err(e) => e,
+                };
+            assert_eq!(err.kind, JournalErrorKind::Io);
+            assert!(
+                open_path.exists(),
+                "unreadable .open must NOT be quarantined as .unclean"
+            );
+            assert!(!temp_dir.path().join("recovery-000001.unclean").exists());
+            assert!(!temp_dir.path().join("recovery-000002.open").exists());
+        }
+
+        // 後片付けのため権限を戻す。
+        fs::set_permissions(&open_path, fs::Permissions::from_mode(0o600)).unwrap();
     }
 }

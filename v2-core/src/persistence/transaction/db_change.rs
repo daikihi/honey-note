@@ -153,12 +153,15 @@ impl DbChange {
             ));
         }
 
-        if !record_key.is_object() {
-            return Err(DataIntegrityError::new(
-                source_location,
-                "record_key",
-                "expected JSON object for record_key",
-            ));
+        match record_key.as_object() {
+            Some(map) if !map.is_empty() => {}
+            _ => {
+                return Err(DataIntegrityError::new(
+                    source_location,
+                    "record_key",
+                    "expected non-empty JSON object for record_key",
+                ));
+            }
         }
         if let Some(ref b) = before {
             if !b.is_object() {
@@ -349,5 +352,26 @@ mod tests {
             "after": {"id": 1}
         }"#;
         assert!(serde_json::from_str::<DbChange>(bad_key_json).is_err());
+
+        // record_key が空オブジェクト {}（from_buffer_row / Deserialize 双方で拒否、#11）
+        assert!(DbChange::from_buffer_row(
+            0,
+            "users".to_string(),
+            "INSERT",
+            r#"{}"#,
+            None,
+            Some(r#"{"id":1}"#)
+        )
+        .is_err());
+
+        let empty_key_json: &str = r#"{
+            "change_index": 0,
+            "table_name": "users",
+            "op": "INSERT",
+            "record_key": {},
+            "before": null,
+            "after": {"id": 1}
+        }"#;
+        assert!(serde_json::from_str::<DbChange>(empty_key_json).is_err());
     }
 }

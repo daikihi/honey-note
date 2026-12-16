@@ -27,7 +27,7 @@ use crate::logging::journal::{JournalDiagnosticSink, JournalSink, StderrDiagnost
 use crate::logging::{LogContext, OperationLogger};
 use crate::persistence::transaction::db_change::DbChange;
 use crate::persistence::transaction::sqlite_guard::{
-    is_in_active_transaction, TxControlAuthorizerGuard,
+    clear_connection_authorizer, is_in_active_transaction, TxControlAuthorizerGuard,
 };
 use crate::persistence::transaction::write_action::{WriteAction, WriteExecutionResult};
 use crate::persistence::transaction::write_tx::WriteTransaction;
@@ -186,6 +186,31 @@ impl TransactionManager {
         Ok(())
     }
 
+    /// `CommitFailed(Unknown)` または `transaction.commit_uncertain` となった試行について、
+    /// `db_transactions.transaction_id` の実在を SQLite へ照合して確定結果を判定する（#13 / §13.4）。
+    ///
+    /// - `db_transactions` に該当 `transaction_id` の行が存在すれば `TransactionOutcome::Committed`。
+    /// - 存在しなければ `TransactionOutcome::RolledBack`。
+    pub async fn reconcile_transaction_outcome(
+        &self,
+        transaction_id: TransactionId,
+    ) -> Result<TransactionOutcome, CoreError> {
+        let tx_id_str: String = transaction_id.to_string();
+        let exists: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM db_transactions WHERE transaction_id = ? LIMIT 1",
+        )
+        .bind(&tx_id_str)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(CoreError::from_sqlx)?;
+
+        if exists.is_some() {
+            Ok(TransactionOutcome::Committed)
+        } else {
+            Ok(TransactionOutcome::RolledBack)
+        }
+    }
+
     /// 書き込みトランザクションを実行し、`CommitSeq`・監査変更収集・`RecoveryJournal` 同期・
     /// `COMMIT` / `ROLLBACK` ライフサイクルを一元統制する。
     pub async fn execute_write<T, F>(
@@ -228,6 +253,9 @@ impl TransactionManager {
 
         let mut discard_conn: bool = false;
         let outcome: Result<WriteExecutionResult<T>, CoreError> = async {
+            // `connect_pool` 以外のプールから取得された接続に残留 authorizer があっても安全に解除してから開始する。
+            clear_connection_authorizer(&mut conn).await;
+
             let mut raw_tx: Transaction<'_, Sqlite> =
                 match conn.begin_with("BEGIN IMMEDIATE").await {
                     Ok(t) => t,

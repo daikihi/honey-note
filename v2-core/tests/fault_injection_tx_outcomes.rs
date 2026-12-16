@@ -510,33 +510,44 @@ async fn commit_observed_sync_failure_reports_unknown_and_emits_diagnostic() {
         .await
         .expect_err("commit_observed sync failure must report CommitFailed(Unknown)");
 
-    match err {
+    let failed_tx_id: TransactionId = match err {
         CoreError::Transaction(TransactionError::CommitFailed {
             transaction_id,
             outcome,
             ..
         }) => {
             assert_eq!(outcome, TransactionOutcome::Unknown);
-            assert!(
-                transaction_id.is_some(),
-                "CommitFailed must preserve transaction_id"
-            );
+            transaction_id.expect("CommitFailed must preserve transaction_id")
         }
         other => panic!("expected CommitFailed(Unknown), got {other:?}"),
-    }
+    };
 
-    // DB は既に COMMIT 済みであることを確認する。
+    // DB は既に COMMIT 済みであり、transaction_id が db_transactions と完全一致し照合で Committed になること（#14）。
     let user_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
         .fetch_one(&db.pool)
         .await
         .unwrap();
+    let committed_tx_id: String =
+        sqlx::query_scalar("SELECT transaction_id FROM db_transactions LIMIT 1")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(user_count, 1);
+    assert_eq!(committed_tx_id, failed_tx_id.to_string());
+    assert_eq!(
+        manager
+            .reconcile_transaction_outcome(failed_tx_id)
+            .await
+            .expect("reconcile outcome"),
+        TransactionOutcome::Committed
+    );
 
-    // OperationLogger に commit_uncertain が記録され、診断チャネルへエラーが出力されていること。
+    // OperationLogger に同一 transaction_id の commit_uncertain が記録され、診断チャネルへエラーが出力されていること。
     let events: Vec<EventEnvelope> = op_logger.snapshot();
     assert!(events.iter().any(|e| matches!(
         &e.body,
-        LogEvent::TransactionCommitUncertain(p) if p.outcome == TransactionOutcome::Unknown
+        LogEvent::TransactionCommitUncertain(p)
+            if p.transaction_id == failed_tx_id && p.outcome == TransactionOutcome::Unknown
     )));
     let diag_lines: Vec<String> = diag.snapshot();
     assert!(diag_lines
@@ -823,4 +834,151 @@ async fn insert_or_rollback_returns_original_constraint_error_and_discards_desyn
         .await
         .expect("subsequent write after discarding desynced connection must succeed");
     assert_eq!(next_res.outcome, TransactionOutcome::Committed);
+}
+
+struct PreparedSignalJournal {
+    inner: FileJournalSink,
+    prepared_synced: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl v2_core::logging::journal::JournalSink for PreparedSignalJournal {
+    fn append_record(
+        &self,
+        payload_utf8_json: &[u8],
+    ) -> Result<v2_core::logging::journal::JournalWriteReceipt, JournalError> {
+        self.inner.append_record(payload_utf8_json)
+    }
+
+    fn sync(&self) -> Result<(), JournalError> {
+        self.inner.sync()?;
+        self.prepared_synced
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+}
+
+/// [T-09] 実際の execute_write の COMMIT 待機中キャンセル時に transaction.commit_uncertain が記録され、
+/// reconcile_transaction_outcome で db_transactions と DB 実状態を矛盾なく照合できること（#13）
+#[tokio::test]
+async fn cancelling_execute_write_during_commit_records_commit_uncertain_and_reconciles_with_db() {
+    use std::future::Future;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll};
+
+    let db: TestDb = TestDb::new().await;
+    let journal_dir: TempDir = TempDir::new().expect("journal dir");
+    let prepared_synced: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+    let journal: Arc<PreparedSignalJournal> = Arc::new(PreparedSignalJournal {
+        inner: FileJournalSink::open_default(journal_dir.path()).expect("open journal"),
+        prepared_synced: Arc::clone(&prepared_synced),
+    });
+    let op_logger: Arc<InMemoryOperationLogger> = Arc::new(InMemoryOperationLogger::new());
+    let clock: Arc<FixedJstClock> = build_clock();
+    let ts_str: String = clock.now().to_rfc3339_millis();
+
+    // 1 接続プールを使い、キャンセルされたワーカーの COMMIT 処理が完了して接続が戻った後に
+    // reconcile_transaction_outcome と users 件数を同じ確定済み状態で照合する。
+    let single_cfg: V2SqliteConfig = V2SqliteConfig::new(db.db_path()).with_max_connections(1);
+    let single_pool: SqlitePool = connect_pool(&single_cfg).await.expect("connect pool");
+
+    let manager: TransactionManager = TransactionManager::new(
+        single_pool.clone(),
+        clock,
+        op_logger.clone(),
+        journal,
+    );
+
+    // 1 ポーリングずつ進め、transaction.prepared の同期完了直後（raw_tx_to_commit.commit().await の
+    // 最初の Poll::Pending）で Future を Drop して COMMIT 待機中キャンセルを実再現する。
+    let mut fut = Box::pin(manager.execute_write(
+        "CancelDuringCommitAwait",
+        LogContext::empty(),
+        |wtx| {
+            let ts_owned: String = ts_str.clone();
+            Box::pin(async move {
+                sqlx::query(
+                    "INSERT INTO users (username, email_hash, password_hash, created_at, updated_at) \
+                     VALUES ('cancel_commit_await', 'cca_e', 'cca_p', ?, ?)",
+                )
+                .bind(&ts_owned)
+                .bind(&ts_owned)
+                .execute(wtx.conn())
+                .await
+                .map_err(CoreError::from_sqlx)?;
+                Ok(WriteAction::Commit(()))
+            })
+        },
+    ));
+
+    let cancelled: bool = std::future::poll_fn(|cx: &mut Context<'_>| {
+        match fut.as_mut().poll(cx) {
+            Poll::Pending => {
+                if prepared_synced.load(Ordering::Acquire) {
+                    // transaction.prepared 同期済み・COMMIT 待機中なのでここで中断を返す。
+                    Poll::Ready(true)
+                } else {
+                    Poll::Pending
+                }
+            }
+            Poll::Ready(res) => panic!(
+                "expected Poll::Pending during SQLite COMMIT await right after prepared sync, got {res:?}"
+            ),
+        }
+    })
+    .await;
+    assert!(cancelled);
+    // ここで Future を Drop すると CommitUncertainDropGuard が発火し commit_uncertain を記録する。
+    drop(fut);
+
+    // RecoveryJournal に prepared -> commit_uncertain が同一 transaction_id で記録されていること。
+    let records: Vec<JournalRecord> = JournalReader::new(journal_dir.path())
+        .read_all_strict()
+        .expect("clean journal after commit cancel");
+    let names: Vec<&str> = records
+        .iter()
+        .map(|r| r.envelope.body.event_name())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["transaction.prepared", "transaction.commit_uncertain"]
+    );
+    let uncertain_tx_id: TransactionId = records[1]
+        .envelope
+        .context
+        .transaction_id
+        .expect("commit_uncertain must have transaction_id");
+    assert_eq!(
+        records[0].envelope.context.transaction_id,
+        Some(uncertain_tx_id)
+    );
+
+    // OperationLogger にも同一 transaction_id の commit_uncertain が残っていること。
+    assert!(op_logger.snapshot().iter().any(|e| matches!(
+        &e.body,
+        LogEvent::TransactionCommitUncertain(p)
+            if p.transaction_id == uncertain_tx_id && p.outcome == TransactionOutcome::Unknown
+    )));
+
+    // 送信済み SQLite ワーカー処理が完了したあと、reconcile_transaction_outcome の結果が
+    // 実際の DB 行有無（users テーブル）と厳密に一致することを検証する。
+    let reconciled: TransactionOutcome = manager
+        .reconcile_transaction_outcome(uncertain_tx_id)
+        .await
+        .expect("reconcile cancelled commit");
+    let user_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+        .fetch_one(&single_pool)
+        .await
+        .unwrap();
+    match reconciled {
+        TransactionOutcome::Committed => assert_eq!(user_count, 1),
+        TransactionOutcome::RolledBack => assert_eq!(user_count, 0),
+        other => panic!("reconcile_transaction_outcome must return Committed or RolledBack, got {other:?}"),
+    }
+
+    // 存在しない transaction_id に対しては RolledBack が返ることも検証する。
+    let missing_outcome: TransactionOutcome = manager
+        .reconcile_transaction_outcome(TransactionId::new_v4())
+        .await
+        .expect("reconcile unknown tx");
+    assert_eq!(missing_outcome, TransactionOutcome::RolledBack);
 }

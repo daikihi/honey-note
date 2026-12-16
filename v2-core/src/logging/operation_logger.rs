@@ -14,13 +14,34 @@ use crate::error::{JournalError, JournalErrorKind};
 use crate::logging::event::EventEnvelope;
 use crate::logging::journal::file_sink::{JournalDiagnosticSink, StderrDiagnosticSink};
 use serde_json::json;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::collections::HashSet;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
+/// 同一プロセス内での二重オープンを防ぐアクティブ運用ログファイル集合。
+static ACTIVE_OP_LOG_FILES: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
+fn active_op_log_files() -> &'static Mutex<HashSet<PathBuf>> {
+    ACTIVE_OP_LOG_FILES.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+struct OpLogProcessLockGuard {
+    canonical_path: PathBuf,
+}
+
+impl Drop for OpLogProcessLockGuard {
+    fn drop(&mut self) {
+        let mut files: MutexGuard<'_, HashSet<PathBuf>> = active_op_log_files()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        files.remove(&self.canonical_path);
+    }
+}
 
 /// 運用ログ（`application.jsonl` 系統）の出力抽象トレイト。
 pub trait OperationLogger: Send + Sync {
@@ -36,6 +57,7 @@ struct FileLoggerState {
 /// 実ファイル（`application.jsonl`）へ JSONL 形式で追記する `OperationLogger` 実装。
 pub struct FileOperationLogger {
     path: PathBuf,
+    _process_lock: OpLogProcessLockGuard,
     state: Mutex<FileLoggerState>,
     diagnostic_sink: Arc<dyn JournalDiagnosticSink>,
     #[cfg(test)]
@@ -91,6 +113,49 @@ impl FileOperationLogger {
             je
         })?;
 
+        // 1. 同一プロセス内および他プロセスからの二重オープンを排他ロックで拒否する（#10）。
+        let canonical_path: PathBuf = fs::canonicalize(&file_path).map_err(|err| {
+            let je: JournalError = JournalError::new(
+                JournalErrorKind::Io,
+                Some(file_path.display().to_string()),
+                None,
+                format!("failed to canonicalize operation log path: {err}"),
+            );
+            emit_op_log_diagnostic(&*diagnostic_sink, "canonicalize_file", &je);
+            je
+        })?;
+        {
+            let mut files: MutexGuard<'_, HashSet<PathBuf>> = active_op_log_files()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if files.contains(&canonical_path) {
+                let je: JournalError = JournalError::new(
+                    JournalErrorKind::Io,
+                    Some(canonical_path.display().to_string()),
+                    None,
+                    "operation log file is already open by another FileOperationLogger in this process",
+                );
+                emit_op_log_diagnostic(&*diagnostic_sink, "lock_file_in_process", &je);
+                return Err(je);
+            }
+            files.insert(canonical_path.clone());
+        }
+        let process_lock: OpLogProcessLockGuard = OpLogProcessLockGuard { canonical_path };
+
+        if let Err(err) = file.try_lock() {
+            let je: JournalError = JournalError::new(
+                JournalErrorKind::Io,
+                Some(file_path.display().to_string()),
+                None,
+                format!("operation log file is already locked by another writer process: {err}"),
+            );
+            emit_op_log_diagnostic(&*diagnostic_sink, "try_lock_file", &je);
+            return Err(je);
+        }
+
+        // 2. 再オープン時に前回の部分書込断片（改行欠落や不正 JSON 末尾行）が残っていないか検証する（#10）。
+        validate_existing_operation_log_tail(&mut file, &file_path, &*diagnostic_sink)?;
+
         file.seek(SeekFrom::End(0)).map_err(|err| {
             let je: JournalError = JournalError::new(
                 JournalErrorKind::Io,
@@ -104,6 +169,7 @@ impl FileOperationLogger {
 
         Ok(Self {
             path: file_path,
+            _process_lock: process_lock,
             state: Mutex::new(FileLoggerState {
                 file,
                 tainted_reason: None,
@@ -293,7 +359,10 @@ fn create_missing_dirs_with_mode_0700(
     missing.reverse();
 
     for dir in missing {
-        fs::create_dir(&dir).map_err(|err| {
+        let mut builder: DirBuilder = DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(0o700);
+        builder.create(&dir).map_err(|err| {
             let je: JournalError = JournalError::new(
                 JournalErrorKind::Io,
                 Some(dir.display().to_string()),
@@ -315,6 +384,86 @@ fn create_missing_dirs_with_mode_0700(
             je
         })?;
     }
+    Ok(())
+}
+
+fn validate_existing_operation_log_tail(
+    file: &mut File,
+    file_path: &Path,
+    diagnostic_sink: &dyn JournalDiagnosticSink,
+) -> Result<(), JournalError> {
+    let file_len: u64 = file.seek(SeekFrom::End(0)).map_err(|err| {
+        let je: JournalError = JournalError::new(
+            JournalErrorKind::Io,
+            Some(file_path.display().to_string()),
+            None,
+            format!("failed to inspect operation log length: {err}"),
+        );
+        emit_op_log_diagnostic(diagnostic_sink, "validate_tail_seek", &je);
+        je
+    })?;
+    if file_len == 0 {
+        return Ok(());
+    }
+
+    file.seek(SeekFrom::Start(0)).map_err(|err| {
+        let je: JournalError = JournalError::new(
+            JournalErrorKind::Io,
+            Some(file_path.display().to_string()),
+            Some(0),
+            format!("failed to rewind operation log for tail validation: {err}"),
+        );
+        emit_op_log_diagnostic(diagnostic_sink, "validate_tail_rewind", &je);
+        je
+    })?;
+
+    let mut content: Vec<u8> = Vec::with_capacity(usize::try_from(file_len).unwrap_or(0));
+    file.read_to_end(&mut content).map_err(|err| {
+        let je: JournalError = JournalError::new(
+            JournalErrorKind::Io,
+            Some(file_path.display().to_string()),
+            None,
+            format!("failed to read operation log for tail validation: {err}"),
+        );
+        emit_op_log_diagnostic(diagnostic_sink, "validate_tail_read", &je);
+        je
+    })?;
+
+    if content.last() != Some(&b'\n') {
+        let last_nl_pos: usize = content
+            .iter()
+            .rposition(|b: &u8| *b == b'\n')
+            .map_or(0, |pos: usize| pos + 1);
+        let je: JournalError = JournalError::new(
+            JournalErrorKind::CorruptionDetected,
+            Some(file_path.display().to_string()),
+            Some(last_nl_pos as u64),
+            "operation log ends with an unterminated partial line; repair or rotate the file before reopening",
+        );
+        emit_op_log_diagnostic(diagnostic_sink, "validate_tail_unterminated", &je);
+        return Err(je);
+    }
+
+    // 末尾行（改行除去後）が有効な EventEnvelope JSON であることを検証する。
+    let without_trailing_nl: &[u8] = &content[..content.len() - 1];
+    let last_line_start: usize = without_trailing_nl
+        .iter()
+        .rposition(|b: &u8| *b == b'\n')
+        .map_or(0, |pos: usize| pos + 1);
+    let last_line: &[u8] = &without_trailing_nl[last_line_start..];
+    if let Err(err) = EventEnvelope::from_json_bytes(last_line) {
+        let je: JournalError = JournalError::new(
+            JournalErrorKind::CorruptionDetected,
+            Some(file_path.display().to_string()),
+            Some(last_line_start as u64),
+            format!(
+                "operation log trailing line is corrupted JSON; repair or rotate the file before reopening: {err}"
+            ),
+        );
+        emit_op_log_diagnostic(diagnostic_sink, "validate_tail_json", &je);
+        return Err(je);
+    }
+
     Ok(())
 }
 
@@ -536,5 +685,37 @@ mod tests {
             .record(&env2)
             .expect_err("tainted operation logger must reject writes");
         assert!(tainted_err.message.contains("tainted"));
+
+        // 巻き戻し失敗で断片が残った状態でロガーを閉じて再オープンしても、破損末尾を検知して拒否すること。
+        drop(logger);
+        let reopen_err: JournalError = match FileOperationLogger::open_default(&log_path) {
+            Ok(_) => panic!("reopening operation log with truncated trailing fragment must fail"),
+            Err(e) => e,
+        };
+        assert_eq!(reopen_err.kind, JournalErrorKind::CorruptionDetected);
+        assert!(reopen_err.message.contains("unterminated"));
+    }
+
+    /// 同一の運用ログファイルへの二重オープンが排他ロックで拒否され、クローズ後に再オープンできること（#10）
+    #[test]
+    fn file_operation_logger_rejects_duplicate_open_until_dropped() {
+        use crate::error::{JournalError, JournalErrorKind};
+
+        let temp_dir: TempDir = TempDir::new().expect("temp dir");
+        let log_path: PathBuf = temp_dir.path().join("application.jsonl");
+
+        {
+            let _first: FileOperationLogger =
+                FileOperationLogger::open_default(&log_path).expect("first open");
+            let dup_err: JournalError = match FileOperationLogger::open_default(&log_path) {
+                Ok(_) => panic!("duplicate open on same operation log file must fail"),
+                Err(e) => e,
+            };
+            assert_eq!(dup_err.kind, JournalErrorKind::Io);
+            assert!(dup_err.message.contains("already open"));
+        }
+
+        let _reopened: FileOperationLogger =
+            FileOperationLogger::open_default(&log_path).expect("reopen after drop must succeed");
     }
 }

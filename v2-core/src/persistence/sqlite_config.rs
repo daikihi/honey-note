@@ -9,6 +9,7 @@
 //! - 本番・バッチ・テストのすべてが `resources/db_v2/migrations/` の同一マイグレーションを適用する。
 
 use crate::error::{CoreError, DbOperationError};
+use crate::persistence::transaction::sqlite_guard::clear_connection_authorizer;
 use sqlx::migrate::{MigrateError, Migrator};
 use sqlx::pool::PoolConnection;
 use sqlx::sqlite::{
@@ -76,10 +77,19 @@ pub fn build_connect_options(config: &V2SqliteConfig) -> SqliteConnectOptions {
 }
 
 /// マイグレーションを適用せず SQLite 接続プールのみ確立する。
+///
+/// 接続がプールへ返却される際（`after_release`）に、キャンセルされた `execute_write` により
+/// 残留したトランザクション制御 authorizer を確実に解除して次回の接続再利用へ影響を残さない。
 pub async fn connect_pool(config: &V2SqliteConfig) -> Result<SqlitePool, CoreError> {
     let options: SqliteConnectOptions = build_connect_options(config);
     let pool: SqlitePool = SqlitePoolOptions::new()
         .max_connections(config.max_connections)
+        .after_release(|conn, _meta| {
+            Box::pin(async move {
+                clear_connection_authorizer(conn).await;
+                Ok(true)
+            })
+        })
         .connect_with(options)
         .await
         .map_err(CoreError::from_sqlx)?;
