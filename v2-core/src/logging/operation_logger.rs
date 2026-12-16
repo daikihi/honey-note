@@ -392,6 +392,8 @@ fn validate_existing_operation_log_tail(
     file_path: &Path,
     diagnostic_sink: &dyn JournalDiagnosticSink,
 ) -> Result<(), JournalError> {
+    const TAIL_SCAN_CHUNK_BYTES: u64 = 8 * 1024;
+
     let file_len: u64 = file.seek(SeekFrom::End(0)).map_err(|err| {
         let je: JournalError = JournalError::new(
             JournalErrorKind::Io,
@@ -406,56 +408,52 @@ fn validate_existing_operation_log_tail(
         return Ok(());
     }
 
-    file.seek(SeekFrom::Start(0)).map_err(|err| {
-        let je: JournalError = JournalError::new(
-            JournalErrorKind::Io,
-            Some(file_path.display().to_string()),
-            Some(0),
-            format!("failed to rewind operation log for tail validation: {err}"),
-        );
-        emit_op_log_diagnostic(diagnostic_sink, "validate_tail_rewind", &je);
-        je
-    })?;
+    // 1. 末尾 1 バイトだけ先に確認し、改行で終わっていない途中切断断片を O(1) で検出する。
+    let last_byte: u8 = {
+        let mut buf: [u8; 1] = [0u8; 1];
+        read_exact_at(
+            file,
+            file_len - 1,
+            &mut buf,
+            file_path,
+            diagnostic_sink,
+            "validate_tail_last_byte",
+        )?;
+        buf[0]
+    };
 
-    let mut content: Vec<u8> = Vec::with_capacity(usize::try_from(file_len).unwrap_or(0));
-    file.read_to_end(&mut content).map_err(|err| {
-        let je: JournalError = JournalError::new(
-            JournalErrorKind::Io,
-            Some(file_path.display().to_string()),
-            None,
-            format!("failed to read operation log for tail validation: {err}"),
-        );
-        emit_op_log_diagnostic(diagnostic_sink, "validate_tail_read", &je);
-        je
-    })?;
-
-    if content.last() != Some(&b'\n') {
-        let last_nl_pos: usize = content
-            .iter()
-            .rposition(|b: &u8| *b == b'\n')
-            .map_or(0, |pos: usize| pos + 1);
+    if last_byte != b'\n' {
+        let (last_line_start, _): (u64, Vec<u8>) = read_trailing_line_backwards(
+            file,
+            file_len,
+            TAIL_SCAN_CHUNK_BYTES,
+            file_path,
+            diagnostic_sink,
+        )?;
         let je: JournalError = JournalError::new(
             JournalErrorKind::CorruptionDetected,
             Some(file_path.display().to_string()),
-            Some(last_nl_pos as u64),
+            Some(last_line_start),
             "operation log ends with an unterminated partial line; repair or rotate the file before reopening",
         );
         emit_op_log_diagnostic(diagnostic_sink, "validate_tail_unterminated", &je);
         return Err(je);
     }
 
-    // 末尾行（改行除去後）が有効な EventEnvelope JSON であることを検証する。
-    let without_trailing_nl: &[u8] = &content[..content.len() - 1];
-    let last_line_start: usize = without_trailing_nl
-        .iter()
-        .rposition(|b: &u8| *b == b'\n')
-        .map_or(0, |pos: usize| pos + 1);
-    let last_line: &[u8] = &without_trailing_nl[last_line_start..];
-    if let Err(err) = EventEnvelope::from_json_bytes(last_line) {
+    // 2. 巨大ログでも全量読込を避けるため、末尾から固定チャンク単位で後方走査して最終行のみ検証する（#10）。
+    let (last_line_start, last_line): (u64, Vec<u8>) = read_trailing_line_backwards(
+        file,
+        file_len - 1,
+        TAIL_SCAN_CHUNK_BYTES,
+        file_path,
+        diagnostic_sink,
+    )?;
+
+    if let Err(err) = EventEnvelope::from_json_bytes(&last_line) {
         let je: JournalError = JournalError::new(
             JournalErrorKind::CorruptionDetected,
             Some(file_path.display().to_string()),
-            Some(last_line_start as u64),
+            Some(last_line_start),
             format!(
                 "operation log trailing line is corrupted JSON; repair or rotate the file before reopening: {err}"
             ),
@@ -465,6 +463,79 @@ fn validate_existing_operation_log_tail(
     }
 
     Ok(())
+}
+
+/// `end_offset`（排他）より手前を固定サイズチャンクで後方走査し、直前の改行以降の 1 行と開始オフセットを返す。
+fn read_trailing_line_backwards(
+    file: &mut File,
+    end_offset: u64,
+    chunk_size: u64,
+    file_path: &Path,
+    diagnostic_sink: &dyn JournalDiagnosticSink,
+) -> Result<(u64, Vec<u8>), JournalError> {
+    let mut cursor: u64 = end_offset;
+    let mut reversed_chunks: Vec<Vec<u8>> = Vec::new();
+    let mut line_start_offset: u64 = 0;
+
+    while cursor > 0 {
+        let start: u64 = cursor.saturating_sub(chunk_size);
+        let len_usize: usize = usize::try_from(cursor - start).unwrap_or(0);
+        let mut chunk: Vec<u8> = vec![0u8; len_usize];
+        read_exact_at(
+            file,
+            start,
+            &mut chunk,
+            file_path,
+            diagnostic_sink,
+            "validate_tail_chunk",
+        )?;
+
+        if let Some(rel_nl) = chunk.iter().rposition(|b: &u8| *b == b'\n') {
+            line_start_offset = start + (rel_nl as u64) + 1;
+            reversed_chunks.push(chunk[(rel_nl + 1)..].to_vec());
+            break;
+        }
+        reversed_chunks.push(chunk);
+        cursor = start;
+    }
+
+    reversed_chunks.reverse();
+    let total_len: usize = reversed_chunks.iter().map(Vec::len).sum();
+    let mut line: Vec<u8> = Vec::with_capacity(total_len);
+    for part in reversed_chunks {
+        line.extend_from_slice(&part);
+    }
+    Ok((line_start_offset, line))
+}
+
+fn read_exact_at(
+    file: &mut File,
+    offset: u64,
+    buf: &mut [u8],
+    file_path: &Path,
+    diagnostic_sink: &dyn JournalDiagnosticSink,
+    stage: &str,
+) -> Result<(), JournalError> {
+    file.seek(SeekFrom::Start(offset)).map_err(|err| {
+        let je: JournalError = JournalError::new(
+            JournalErrorKind::Io,
+            Some(file_path.display().to_string()),
+            Some(offset),
+            format!("failed to seek operation log at offset {offset}: {err}"),
+        );
+        emit_op_log_diagnostic(diagnostic_sink, stage, &je);
+        je
+    })?;
+    file.read_exact(buf).map_err(|err| {
+        let je: JournalError = JournalError::new(
+            JournalErrorKind::Io,
+            Some(file_path.display().to_string()),
+            Some(offset),
+            format!("failed to read operation log at offset {offset}: {err}"),
+        );
+        emit_op_log_diagnostic(diagnostic_sink, stage, &je);
+        je
+    })
 }
 
 fn emit_op_log_diagnostic(sink: &dyn JournalDiagnosticSink, stage: &str, err: &JournalError) {
@@ -717,5 +788,60 @@ mod tests {
 
         let _reopened: FileOperationLogger =
             FileOperationLogger::open_default(&log_path).expect("reopen after drop must succeed");
+    }
+
+    /// 複数チャンク（8 KiB 超）の運用ログでも末尾チャンク走査で正常再オープンでき、改行付き破損最終行は拒否すること（#10）
+    #[test]
+    fn file_operation_logger_validates_large_tail_across_chunks_and_rejects_corrupt_final_json() {
+        use crate::error::{JournalError, JournalErrorKind};
+
+        let temp_dir: TempDir = TempDir::new().expect("temp dir");
+        let log_path: PathBuf = temp_dir.path().join("large_application.jsonl");
+        let ts: JstDateTime = JstDateTime::from_ymd_hms_millis(2026, 12, 16, 23, 30, 0, 0).unwrap();
+
+        // 8 KiB チャンク境界を跨ぐ単一ロング行＋複数行を書き込む。
+        let large_op_name: String = "LargeOp_".to_string() + &"X".repeat(12_000);
+        let large_env: EventEnvelope = EventEnvelope::new(
+            ts,
+            LogContext::empty(),
+            LogEvent::OperationStarted(OperationStartedPayload {
+                operation_name: large_op_name,
+            }),
+        );
+        {
+            let logger: FileOperationLogger =
+                FileOperationLogger::open_default(&log_path).expect("open");
+            logger.record(&large_env).expect("record large line 1");
+            logger.record(&large_env).expect("record large line 2");
+        }
+        assert!(fs::metadata(&log_path).unwrap().len() > 24_000);
+
+        // チャンク境界を跨ぐ最終行でも正常に再オープンできること。
+        {
+            let reopened: FileOperationLogger =
+                FileOperationLogger::open_default(&log_path).expect("reopen large valid log");
+            let small_env: EventEnvelope = EventEnvelope::new(
+                ts,
+                LogContext::empty(),
+                LogEvent::OperationStarted(OperationStartedPayload {
+                    operation_name: "AfterLargeReopen".to_string(),
+                }),
+            );
+            reopened.record(&small_env).expect("append after reopen");
+        }
+
+        // 末尾に改行付きの破損 JSON 行が混入していた場合は再オープンで CorruptionDetected になること。
+        {
+            use std::io::Write;
+            let mut raw: fs::File = fs::OpenOptions::new().append(true).open(&log_path).unwrap();
+            raw.write_all(b"{corrupted_json_line\n").unwrap();
+            raw.flush().unwrap();
+        }
+        let corrupt_err: JournalError = match FileOperationLogger::open_default(&log_path) {
+            Ok(_) => panic!("reopening log with corrupted final JSON line must fail"),
+            Err(e) => e,
+        };
+        assert_eq!(corrupt_err.kind, JournalErrorKind::CorruptionDetected);
+        assert!(corrupt_err.message.contains("corrupted JSON"));
     }
 }

@@ -156,10 +156,14 @@ impl TxControlAuthorizerGuard {
         })
     }
 
-    /// コールバック正常終了後にガードを完全解除し、接続から C authorizer コールバックを取り外す。
+    /// コールバック終了後に SQLx ワーカーの保留中 SQL 完了を待ってからガードを完全解除する。
+    ///
+    /// コールバック内で SQL Future だけをタイムアウトキャンセルして戻った場合でも、
+    /// `conn.lock_handle().await` が戻るまではガード（`DenyAllTxControl`）を維持するため、
+    /// ワーカーに残留していた不正 `COMMIT` は確実に `SQLITE_DENY` で拒否される。
+    /// また、`lock_handle().await` 待機中に `clear` 自体がキャンセルされた場合も
+    /// `self.cleared == false` のまま `Drop` が走り、`DenyExceptRollback` による保護が維持される。
     pub(crate) async fn clear(mut self, conn: &mut SqliteConnection) {
-        self.cleared = true;
-        remove_guard_entry(self.guard_id, self.conn_key);
         if let Ok(mut locked) = conn.lock_handle().await {
             unsafe {
                 let _ = sqlite3_set_authorizer(
@@ -168,6 +172,8 @@ impl TxControlAuthorizerGuard {
                     ptr::null_mut(),
                 );
             }
+            self.cleared = true;
+            remove_guard_entry(self.guard_id, self.conn_key);
         }
     }
 }

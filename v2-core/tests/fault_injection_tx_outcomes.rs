@@ -876,13 +876,12 @@ async fn cancelling_execute_write_during_commit_records_commit_uncertain_and_rec
     let clock: Arc<FixedJstClock> = build_clock();
     let ts_str: String = clock.now().to_rfc3339_millis();
 
-    // 1 接続プールを使い、キャンセルされたワーカーの COMMIT 処理が完了して接続が戻った後に
-    // reconcile_transaction_outcome と users 件数を同じ確定済み状態で照合する。
-    let single_cfg: V2SqliteConfig = V2SqliteConfig::new(db.db_path()).with_max_connections(1);
-    let single_pool: SqlitePool = connect_pool(&single_cfg).await.expect("connect pool");
-
+    // 複数接続 WAL プール（max_connections = 5）上で、キャンセル直後に別接続から
+    // reconcile_transaction_outcome を呼んでも BEGIN IMMEDIATE により先行 COMMIT 完了を待って
+    // 正確に照合できることを検証する（#13）。
+    let multi_pool: SqlitePool = db.pool.clone();
     let manager: TransactionManager = TransactionManager::new(
-        single_pool.clone(),
+        multi_pool.clone(),
         clock,
         op_logger.clone(),
         journal,
@@ -966,7 +965,7 @@ async fn cancelling_execute_write_during_commit_records_commit_uncertain_and_rec
         .await
         .expect("reconcile cancelled commit");
     let user_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
-        .fetch_one(&single_pool)
+        .fetch_one(&multi_pool)
         .await
         .unwrap();
     match reconciled {
@@ -981,4 +980,68 @@ async fn cancelling_execute_write_during_commit_records_commit_uncertain_and_rec
         .await
         .expect("reconcile unknown tx");
     assert_eq!(missing_outcome, TransactionOutcome::RolledBack);
+}
+
+/// [T-09] 複数接続 WAL で先行書込トランザクションが COMMIT 完了するまで reconcile_transaction_outcome が待機し、
+/// 古いスナップショットで RolledBack と誤判定せず Committed を返すこと（#13）
+#[tokio::test]
+async fn reconcile_waits_for_in_flight_commit_across_multiple_wal_connections() {
+    let db: TestDb = TestDb::new().await;
+    let journal_dir: TempDir = TempDir::new().expect("journal dir");
+    let journal: Arc<FileJournalSink> =
+        Arc::new(FileJournalSink::open_default(journal_dir.path()).expect("open journal"));
+    let op_logger: Arc<InMemoryOperationLogger> = Arc::new(InMemoryOperationLogger::new());
+    let clock: Arc<FixedJstClock> = build_clock();
+    let ts_str: String = clock.now().to_rfc3339_millis();
+
+    // max_connections = 5 の複数接続プールで競合を再現する。
+    let manager: Arc<TransactionManager> = Arc::new(TransactionManager::new(
+        db.pool.clone(),
+        clock,
+        op_logger,
+        journal,
+    ));
+
+    let in_flight_tx_id: TransactionId = TransactionId::new_v4();
+    let tx_id_str: String = in_flight_tx_id.to_string();
+
+    // 接続 #1 で BEGIN IMMEDIATE して db_transactions に仮挿入した状態（未 COMMIT・処理中相当）を作る。
+    let mut writer_conn: sqlx::pool::PoolConnection<sqlx::Sqlite> =
+        db.pool.acquire().await.expect("acquire writer conn");
+    let mut writer_tx: sqlx::Transaction<'_, sqlx::Sqlite> = writer_conn
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin immediate on conn #1");
+    let op_id_str: String = v2_core::domain::id::OperationId::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO db_transactions (transaction_id, operation_id, operation_name, actor_user_id, created_at) \
+         VALUES (?, ?, 'InFlightCommit', NULL, ?)",
+    )
+    .bind(&tx_id_str)
+    .bind(&op_id_str)
+    .bind(&ts_str)
+    .execute(&mut *writer_tx)
+    .await
+    .expect("insert db_transactions row");
+
+    // 接続 #1 が COMMIT 完了する前に、別タスク（接続 #2）から reconcile_transaction_outcome を実行する。
+    let mgr_clone: Arc<TransactionManager> = Arc::clone(&manager);
+    let reconcile_handle: tokio::task::JoinHandle<TransactionOutcome> = tokio::spawn(async move {
+        mgr_clone
+            .reconcile_transaction_outcome(in_flight_tx_id)
+            .await
+            .expect("reconcile must succeed after writer commits")
+    });
+
+    // 40ms 経過しても、接続 #1 が未確定の間は古い WAL スナップショットで RolledBack を返さず待機していること。
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        !reconcile_handle.is_finished(),
+        "reconcile_transaction_outcome must wait for in-flight write transaction instead of returning stale RolledBack"
+    );
+
+    // 接続 #1 を COMMIT すると、待機していた接続 #2 が即座に Committed を返すこと。
+    writer_tx.commit().await.expect("commit writer tx");
+    let outcome: TransactionOutcome = reconcile_handle.await.expect("reconcile task join");
+    assert_eq!(outcome, TransactionOutcome::Committed);
 }

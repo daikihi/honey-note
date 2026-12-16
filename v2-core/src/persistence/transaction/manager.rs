@@ -189,20 +189,35 @@ impl TransactionManager {
     /// `CommitFailed(Unknown)` または `transaction.commit_uncertain` となった試行について、
     /// `db_transactions.transaction_id` の実在を SQLite へ照合して確定結果を判定する（#13 / §13.4）。
     ///
+    /// 複数接続の WAL モード（同一プロセス内プール・別プロセス双方）でも、キャンセル直後に
+    /// 先行 `COMMIT` が完了前の古いスナップショットを読んで `RolledBack` と誤判定しないよう、
+    /// `BEGIN IMMEDIATE` で先行書込トランザクションの完了を待機した上で最新スナップショットを
+    /// 照合し、DB を変更せず即座に `ROLLBACK` して終了する。
+    ///
     /// - `db_transactions` に該当 `transaction_id` の行が存在すれば `TransactionOutcome::Committed`。
     /// - 存在しなければ `TransactionOutcome::RolledBack`。
     pub async fn reconcile_transaction_outcome(
         &self,
         transaction_id: TransactionId,
     ) -> Result<TransactionOutcome, CoreError> {
+        let mut conn: PoolConnection<Sqlite> =
+            self.pool.acquire().await.map_err(CoreError::from_sqlx)?;
+        let mut tx: Transaction<'_, Sqlite> = conn
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(CoreError::from_sqlx)?;
+
         let tx_id_str: String = transaction_id.to_string();
-        let exists: Option<i64> = sqlx::query_scalar(
+        let exists_res: Result<Option<i64>, sqlx::Error> = sqlx::query_scalar(
             "SELECT 1 FROM db_transactions WHERE transaction_id = ? LIMIT 1",
         )
         .bind(&tx_id_str)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(CoreError::from_sqlx)?;
+        .fetch_optional(&mut *tx)
+        .await;
+
+        let rollback_res: Result<(), sqlx::Error> = tx.rollback().await;
+        let exists: Option<i64> = exists_res.map_err(CoreError::from_sqlx)?;
+        rollback_res.map_err(CoreError::from_sqlx)?;
 
         if exists.is_some() {
             Ok(TransactionOutcome::Committed)

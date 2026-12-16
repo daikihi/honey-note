@@ -906,6 +906,107 @@ async fn blocks_queued_direct_commit_even_when_execute_write_future_is_cancelled
         .expect("raw commit on recycled connection must succeed after after_release");
 }
 
+/// [T-07] コールバック内部で SQL Future だけをタイムアウトキャンセルして Err で戻った場合でも、
+/// clear() がワーカー完了までガードを維持して保留中 COMMIT を拒否し、ロールバック後に接続再利用できること（#17）
+#[tokio::test]
+async fn blocks_queued_direct_commit_when_callback_internally_cancels_sql_future_and_returns_error() {
+    use sqlx::SqlitePool;
+    use std::time::Duration;
+    use v2_core::error::DbOperationError;
+
+    let db: TestDb = TestDb::new().await;
+    let journal_dir: TempDir = TempDir::new().expect("journal temp dir");
+    let journal: Arc<FileJournalSink> =
+        Arc::new(FileJournalSink::open_default(journal_dir.path()).expect("open journal"));
+    let op_logger: Arc<InMemoryOperationLogger> = Arc::new(InMemoryOperationLogger::new());
+    let clock: Arc<FixedJstClock> = build_fixed_clock();
+    let ts_str: String = clock.now_rfc3339_millis();
+
+    let single_cfg: V2SqliteConfig = V2SqliteConfig::new(db.db_path()).with_max_connections(1);
+    let single_pool: SqlitePool = connect_pool(&single_cfg).await.expect("connect pool");
+
+    let manager: TransactionManager = TransactionManager::new(
+        single_pool.clone(),
+        clock,
+        op_logger,
+        journal,
+    );
+
+    let err: CoreError = manager
+        .execute_write(
+            "InnerCancelDirectCommit",
+            LogContext::empty(),
+            move |wtx| {
+                let t: String = ts_str.clone();
+                Box::pin(async move {
+                    sqlx::query(
+                        "INSERT INTO users (username, email_hash, password_hash, created_at, updated_at) \
+                         VALUES ('inner_cancel_u', 'ic_e', 'ic_p', ?, ?)",
+                    )
+                    .bind(&t)
+                    .bind(&t)
+                    .execute(wtx.conn())
+                    .await
+                    .map_err(CoreError::from_sqlx)?;
+
+                    // 重い CTE + "; COMMIT;" を送信し、コールバック内部で 5ms タイムアウトキャンセルして Err で戻る。
+                    // ワーカーが COMMIT へ到達するときも clear().await が完了までガードを維持するため拒否される。
+                    let timed = tokio::time::timeout(
+                        Duration::from_millis(5),
+                        sqlx::Executor::execute(
+                            wtx.conn(),
+                            "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 350000) \
+                             SELECT COUNT(*) FROM cnt; COMMIT;",
+                        ),
+                    )
+                    .await;
+                    match timed {
+                        Err(_elapsed) => Err::<WriteAction<()>, CoreError>(CoreError::DbOperation(
+                            DbOperationError {
+                                sqlite_code: None,
+                                is_busy: false,
+                                message: "callback internally cancelled pending SQL future"
+                                    .to_string(),
+                            },
+                        )),
+                        Ok(Ok(_)) => panic!("direct COMMIT inside callback must never succeed"),
+                        Ok(Err(sqlx_err)) => Err(CoreError::from_sqlx(sqlx_err)),
+                    }
+                })
+            },
+        )
+        .await
+        .expect_err("inner-cancelled callback must fail and roll back");
+
+    assert!(
+        err.to_string().contains("callback internally cancelled")
+            || err.to_string().contains("not authorized"),
+        "unexpected error: {err:?}"
+    );
+
+    // 保留中だった直接 COMMIT は拒否され、TransactionManager による ROLLBACK 後に 0 件であること。
+    let user_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+        .fetch_one(&single_pool)
+        .await
+        .expect("count users after inner cancel");
+    assert_eq!(
+        user_count, 0,
+        "queued direct COMMIT must NOT commit when callback internally cancels SQL future"
+    );
+
+    // 同一接続が正常にクリーンアップ・再利用できること。
+    let mut raw_tx: sqlx::Transaction<'_, sqlx::Sqlite> =
+        single_pool.begin().await.expect("begin after inner cancel");
+    sqlx::query("SELECT 1")
+        .execute(&mut *raw_tx)
+        .await
+        .expect("select on recycled conn");
+    raw_tx
+        .commit()
+        .await
+        .expect("raw commit on recycled conn must succeed");
+}
+
 trait ClockExt {
     fn now_rfc3339_millis(&self) -> String;
 }

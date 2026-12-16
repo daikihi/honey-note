@@ -736,6 +736,16 @@ fn acquire_directory_lock(
     })
 }
 
+fn parent_dir_for_fsync(path: &Path) -> Option<&Path> {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => Some(p),
+        // 単一階層の相対パス（例: "journal"）では parent() が空パス "" を返すため "." を同期する。
+        Some(_) => Some(Path::new(".")),
+        // ルートディレクトリ "/" など親を持たないパスのみスキップする。
+        None => None,
+    }
+}
+
 fn create_dir_all_durable(
     target_dir: &Path,
     diagnostic_sink: &dyn JournalDiagnosticSink,
@@ -759,11 +769,9 @@ fn create_dir_all_durable(
     // 前回の作成直後に親ディレクトリ fsync が失敗／クラッシュしていた再試行経路でも
     // 耐久化を漏らさないよう、最下位の既存ディレクトリの親エントリを必ず同期する。
     if let Some(ref existing) = first_existing {
-        if let Some(parent_dir) = existing.parent() {
-            if !parent_dir.as_os_str().is_empty() {
-                let existing_label: String = existing.display().to_string();
-                fsync_dir(parent_dir, &existing_label, diagnostic_sink)?;
-            }
+        if let Some(parent_dir) = parent_dir_for_fsync(existing) {
+            let existing_label: String = existing.display().to_string();
+            fsync_dir(parent_dir, &existing_label, diagnostic_sink)?;
         }
     }
 
@@ -784,12 +792,10 @@ fn create_dir_all_durable(
         enforce_dir_mode_0700(&dir, diagnostic_sink)?;
 
         // 新規作成したディレクトリの親エントリを fsync して電源断でもパスが消失しないようにする。
-        let parent_dir: &Path = match dir.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p,
-            _ => Path::new("."),
-        };
-        let dir_label: String = dir.display().to_string();
-        fsync_dir(parent_dir, &dir_label, diagnostic_sink)?;
+        if let Some(parent_dir) = parent_dir_for_fsync(&dir) {
+            let dir_label: String = dir.display().to_string();
+            fsync_dir(parent_dir, &dir_label, diagnostic_sink)?;
+        }
     }
 
     Ok(())
@@ -1401,7 +1407,7 @@ mod tests {
         assert!(temp_dir.path().join("recovery-000001.jsonl").exists());
         assert!(temp_dir.path().join("recovery-000002.open").exists());
 
-        // 障害解除後の再試行で既存の空 recovery-000002.open を引き継ぎ、追記・読戻しが成功すること。
+        // 障害解除後の再試行で既存の空 recovery-000002.open を引き継ぎ、fsync_dir と追記・読戻しが成功すること。
         FSYNC_DIR_TEST_HOOK.with(|cell| {
             *cell.borrow_mut() = FsyncDirTestHook::default();
         });
@@ -1411,6 +1417,15 @@ mod tests {
         assert!(receipt.rotated);
         assert_eq!(receipt.segment_name, "recovery-000002.open");
         assert_eq!(receipt.byte_offset, 0);
+
+        let retry_calls: Vec<(std::path::PathBuf, String)> =
+            FSYNC_DIR_TEST_HOOK.with(|cell| cell.borrow().recorded_calls.clone());
+        assert!(
+            retry_calls
+                .iter()
+                .any(|(dir, label)| dir == temp_dir.path() && label == "recovery-000002.open"),
+            "rotation retry must call fsync_dir for recovery-000002.open, calls={retry_calls:?}"
+        );
 
         let records: Vec<JournalRecord> = JournalReader::new(temp_dir.path())
             .read_all_strict()
@@ -1467,5 +1482,69 @@ mod tests {
 
         // 後片付けのため権限を戻す。
         fs::set_permissions(&open_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    /// 単一階層の相対パス（例: "journal"）でも親 "." の fsync 失敗後の再オープン時に "." が再同期されること（#2）
+    #[test]
+    fn resyncs_dot_parent_for_single_segment_relative_path_on_retry() {
+        use super::{parent_dir_for_fsync, FsyncDirTestHook, FSYNC_DIR_TEST_HOOK};
+        use std::path::{Path, PathBuf};
+
+        assert_eq!(parent_dir_for_fsync(Path::new("journal")), Some(Path::new(".")));
+        assert_eq!(
+            parent_dir_for_fsync(Path::new("a/b")),
+            Some(Path::new("a"))
+        );
+        assert_eq!(parent_dir_for_fsync(Path::new("/")), None);
+
+        // 他テストのカレントディレクトリに影響を与えないよう、Drop 掃除付きの一意な単一階層相対パスで実検証する。
+        struct RelativeDirCleanup(PathBuf);
+        impl Drop for RelativeDirCleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let unique_rel_name: String = format!(
+            ".v2_core_rel_fsync_test_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let rel_path: PathBuf = PathBuf::from(&unique_rel_name);
+        let _cleanup: RelativeDirCleanup = RelativeDirCleanup(rel_path.clone());
+
+        let diag: Arc<InMemoryDiagnosticSink> = Arc::new(InMemoryDiagnosticSink::new());
+
+        // 1 回目: 単一階層相対ディレクトリ作成直後の親 "." の fsync を失敗させる。
+        FSYNC_DIR_TEST_HOOK.with(|cell| {
+            *cell.borrow_mut() = FsyncDirTestHook {
+                recorded_calls: Vec::new(),
+                fail_when_label_ends_with: Some(unique_rel_name.clone()),
+            };
+        });
+        let first_err: JournalError =
+            match FileJournalSink::open_with_options(&rel_path, 4096, diag.clone()) {
+                Ok(_) => panic!("initial parent fsync failure on relative path must fail"),
+                Err(e) => e,
+            };
+        assert_eq!(first_err.kind, JournalErrorKind::SyncFailed);
+        assert!(rel_path.exists());
+
+        // 2 回目: 既存ディレクトリ扱いになっても親 "." の fsync_dir が必ず再実行されて成功すること。
+        FSYNC_DIR_TEST_HOOK.with(|cell| {
+            *cell.borrow_mut() = FsyncDirTestHook::default();
+        });
+        let sink: FileJournalSink =
+            FileJournalSink::open_with_options(&rel_path, 4096, diag)
+                .expect("reopen of single-segment relative path must succeed");
+        let calls: Vec<(PathBuf, String)> =
+            FSYNC_DIR_TEST_HOOK.with(|cell| cell.borrow().recorded_calls.clone());
+        assert!(
+            calls
+                .iter()
+                .any(|(dir, label)| dir == Path::new(".") && label == &unique_rel_name),
+            "reopen of single-segment relative path must resync '.', calls={calls:?}"
+        );
+        drop(sink);
     }
 }
