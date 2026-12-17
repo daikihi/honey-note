@@ -801,38 +801,146 @@ async fn rejects_dirty_change_buffer_at_start_and_no_change_after_ensure_commit_
     assert_eq!(dirty_err.error_code(), ErrorCode::DataIntegrityError);
 }
 
-/// SQLx ワーカーを重い CTE で占有した直後に独立した単一文 `"COMMIT"` をワーカーキューへ積み、
-/// 未実行（`Poll::Pending`）のまま Future を Drop して「送信済み・未実行の独立 COMMIT」状態を確実に作る。
-async fn enqueue_busy_then_independent_commit_unexecuted(conn: &mut sqlx::SqliteConnection) {
+/// SQLx の SQLite ワーカースレッドをタイミング非依存で物理的に一時停止・再開するためのテスト用同期ゲート。
+struct WorkerPauseGate {
+    entered_tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    release_rx: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+/// テストが途中でパニックしても SQLx ワーカースレッドをデッドロックさせないための解放ガード。
+struct WorkerReleaseGuard(Option<std::sync::mpsc::Sender<()>>);
+
+impl WorkerReleaseGuard {
+    fn release(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl Drop for WorkerReleaseGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+unsafe extern "C" fn test_block_sqlite_fn(
+    ctx: *mut libsqlite3_sys::sqlite3_context,
+    _argc: std::ffi::c_int,
+    _argv: *mut *mut libsqlite3_sys::sqlite3_value,
+) {
+    let user_data: *mut std::ffi::c_void = unsafe { libsqlite3_sys::sqlite3_user_data(ctx) };
+    let gate: &WorkerPauseGate = unsafe { &*(user_data as *const WorkerPauseGate) };
+
+    if let Some(tx) = gate
+        .entered_tx
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take()
+    {
+        let _ = tx.send(());
+    }
+    if let Some(rx) = gate
+        .release_rx
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take()
+    {
+        let _ = rx.recv_timeout(std::time::Duration::from_secs(10));
+    }
+
+    unsafe {
+        libsqlite3_sys::sqlite3_result_int(ctx, 1);
+    }
+}
+
+unsafe extern "C" fn drop_worker_pause_gate(user_data: *mut std::ffi::c_void) {
+    if !user_data.is_null() {
+        unsafe {
+            drop(Arc::from_raw(user_data as *const WorkerPauseGate));
+        }
+    }
+}
+
+/// 指定の SQLite 接続へテスト専用関数 `test_block()` を登録し、停止通知 `Receiver` と再開ガードを返す。
+async fn register_test_block_function(
+    conn: &mut sqlx::SqliteConnection,
+) -> (std::sync::mpsc::Receiver<()>, WorkerReleaseGuard) {
+    let (entered_tx, entered_rx): (
+        std::sync::mpsc::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    ) = std::sync::mpsc::channel();
+    let (release_tx, release_rx): (
+        std::sync::mpsc::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    ) = std::sync::mpsc::channel();
+
+    let gate: Arc<WorkerPauseGate> = Arc::new(WorkerPauseGate {
+        entered_tx: std::sync::Mutex::new(Some(entered_tx)),
+        release_rx: std::sync::Mutex::new(Some(release_rx)),
+    });
+    let fn_name: std::ffi::CString = std::ffi::CString::new("test_block").expect("cstr");
+    let raw_gate: *mut std::ffi::c_void = Arc::into_raw(gate) as *mut std::ffi::c_void;
+
+    let mut locked = conn.lock_handle().await.expect("lock sqlite handle");
+    let rc: std::ffi::c_int = unsafe {
+        libsqlite3_sys::sqlite3_create_function_v2(
+            locked.as_raw_handle().as_ptr(),
+            fn_name.as_ptr(),
+            0,
+            libsqlite3_sys::SQLITE_UTF8,
+            raw_gate,
+            Some(test_block_sqlite_fn),
+            None,
+            None,
+            Some(drop_worker_pause_gate),
+        )
+    };
+    if rc != libsqlite3_sys::SQLITE_OK {
+        unsafe {
+            drop_worker_pause_gate(raw_gate);
+        }
+        panic!("sqlite3_create_function_v2 failed with rc={rc}");
+    }
+
+    (entered_rx, WorkerReleaseGuard(Some(release_tx)))
+}
+
+/// `SELECT test_block()` で SQLx ワーカースレッドを物理的に停止させたこと（`entered_rx` 受信）を
+/// 確認した直後に、独立した単一文 `"COMMIT"` を FIFO キューへ積んで未実行のまま Future を Drop する。
+async fn enqueue_blocked_worker_then_independent_commit_unexecuted(
+    conn: &mut sqlx::SqliteConnection,
+    entered_rx: std::sync::mpsc::Receiver<()>,
+) {
     use std::future::Future;
     use std::task::{Context, Poll};
 
-    // 1. 重い再帰 CTE だけのコマンドを 1 ポール送信して SQLx ワーカーを数十 ms 占有し、即座に Drop する。
-    let mut slow_fut = Box::pin(sqlx::Executor::execute(
-        &mut *conn,
-        "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 500000) \
-         SELECT COUNT(*) FROM cnt",
-    ));
-    let slow_enqueued: bool = std::future::poll_fn(|cx: &mut Context<'_>| {
-        match slow_fut.as_mut().poll(cx) {
+    // 1. SELECT test_block() を 1 ポール送信し、SQLx ワーカー OS スレッドが test_block() 内に
+    //    入って停止したことをチャネル受信で決定的に確認してから Future を Drop する。
+    let mut block_fut = Box::pin(sqlx::Executor::execute(&mut *conn, "SELECT test_block()"));
+    let block_enqueued: bool = std::future::poll_fn(|cx: &mut Context<'_>| {
+        match block_fut.as_mut().poll(cx) {
             Poll::Pending => Poll::Ready(true),
             Poll::Ready(res) => {
-                panic!("slow CTE must stay running on SQLx worker after first poll, got {res:?}")
+                panic!("test_block() must block SQLx worker after first poll, got {res:?}")
             }
         }
     })
     .await;
-    assert!(slow_enqueued);
-    drop(slow_fut);
+    assert!(block_enqueued);
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("SQLx worker must enter test_block() barrier");
+    drop(block_fut);
 
-    // 2. ワーカーが CTE 実行中の間に、独立した単一コマンドとして "COMMIT" を FIFO キューへ積む。
-    //    単一文 "COMMIT" のため、先行 CTE の受信側破棄に影響されずワーカーが必ず次コマンドとして実行する。
+    // 2. ワーカーが test_block() で物理停止している間に、独立した単一コマンド "COMMIT" を FIFO キューへ積む。
+    //    ワーカー停止中のため "COMMIT" は確実に未実行（Poll::Pending）であり、再開後に必ず次コマンドとして処理される。
     let mut commit_fut = Box::pin(sqlx::Executor::execute(&mut *conn, "COMMIT"));
     let commit_enqueued: bool = std::future::poll_fn(|cx: &mut Context<'_>| {
         match commit_fut.as_mut().poll(cx) {
             Poll::Pending => Poll::Ready(true),
             Poll::Ready(res) => panic!(
-                "independent COMMIT must remain queued (Poll::Pending) behind busy worker, got {res:?}"
+                "independent COMMIT must remain queued (Poll::Pending) while worker is paused, got {res:?}"
             ),
         }
     })
@@ -841,8 +949,9 @@ async fn enqueue_busy_then_independent_commit_unexecuted(conn: &mut sqlx::Sqlite
     drop(commit_fut);
 }
 
-/// [T-07] 独立した直接 COMMIT が送信済み・未実行の状態で execute_write Future がキャンセルされても、
-/// 降格 authorizer が COMMIT を拒否し SQLx の ROLLBACK 後に接続が正常再利用できること（#17）
+/// [T-07] ワーカーをバリア停止した状態で独立した直接 COMMIT を送信済み・未実行にし、
+/// execute_write Future をキャンセル後にワーカーを再開しても降格 authorizer が COMMIT を拒否し
+/// SQLx の ROLLBACK 後に接続が正常再利用できること（#17）
 #[tokio::test]
 async fn blocks_queued_direct_commit_even_when_execute_write_future_is_cancelled() {
     use sqlx::SqlitePool;
@@ -861,6 +970,12 @@ async fn blocks_queued_direct_commit_even_when_execute_write_future_is_cancelled
     let single_cfg: V2SqliteConfig = V2SqliteConfig::new(db.db_path()).with_max_connections(1);
     let single_pool: SqlitePool = connect_pool(&single_cfg).await.expect("connect pool");
 
+    // 1 接続プールの接続へテスト専用バリア関数 test_block() を事前登録する。
+    let (entered_rx, mut release_guard): (std::sync::mpsc::Receiver<()>, WorkerReleaseGuard) = {
+        let mut setup_conn = single_pool.acquire().await.expect("acquire setup conn");
+        register_test_block_function(&mut setup_conn).await
+    };
+
     let manager: TransactionManager = TransactionManager::new(
         single_pool.clone(),
         clock,
@@ -871,8 +986,8 @@ async fn blocks_queued_direct_commit_even_when_execute_write_future_is_cancelled
     let commit_enqueued: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
     let commit_flag: Arc<AtomicBool> = Arc::clone(&commit_enqueued);
 
-    // INSERT 完了後に、独立した "COMMIT" をワーカーの FIFO キューへ積んだ直後に待機へ入り、
-    // 外側のポーラが即座に execute_write Future をキャンセル（Drop）する。
+    // INSERT 完了後にワーカーを test_block() で物理停止 → 独立 "COMMIT" をキューへ積んで待機に入り、
+    // 外側のポーラが即座に execute_write Future をキャンセル（Drop）してからワーカーを再開する。
     let mut pinned = Box::pin(manager.execute_write(
         "CancelledDirectCommit",
         LogContext::empty(),
@@ -890,7 +1005,8 @@ async fn blocks_queued_direct_commit_even_when_execute_write_future_is_cancelled
                 .await
                 .map_err(CoreError::from_sqlx)?;
 
-                enqueue_busy_then_independent_commit_unexecuted(wtx.conn()).await;
+                enqueue_blocked_worker_then_independent_commit_unexecuted(wtx.conn(), entered_rx)
+                    .await;
                 flag.store(true, Ordering::Release);
                 std::future::pending::<()>().await;
 
@@ -915,11 +1031,14 @@ async fn blocks_queued_direct_commit_even_when_execute_write_future_is_cancelled
     })
     .await;
     assert!(cancelled);
-    // 独立 COMMIT がワーカー未実行のままキューに積まれている瞬間に execute_write を Drop する。
-    drop(pinned);
 
-    // 同じ 1 接続プールの接続を取得できれば、ワーカー上の CTE・独立 COMMIT 拒否・SQLx ROLLBACK・
-    // after_release による authorizer 解除まですべて完了している。
+    // 1. ワーカー停止中・独立 COMMIT 未実行のまま execute_write Future を Drop する。
+    drop(pinned);
+    // 2. Drop 完了（降格済み）の後にワーカーを再開し、独立 COMMIT を実行させる。
+    release_guard.release();
+
+    // 同じ 1 接続プールの接続を取得できれば、ワーカー上の test_block・独立 COMMIT 拒否・
+    // SQLx ROLLBACK・after_release による authorizer 解除まですべて完了している。
     let user_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
         .fetch_one(&single_pool)
         .await
@@ -942,11 +1061,14 @@ async fn blocks_queued_direct_commit_even_when_execute_write_future_is_cancelled
         .expect("raw commit on recycled connection must succeed after after_release");
 }
 
-/// [T-07] コールバック内部で独立した COMMIT を送信済み・未実行のままキャンセルして Err で戻った場合でも、
-/// clear() がワーカー完了までガードを維持して保留中 COMMIT を拒否し、ロールバック後に接続再利用できること（#17）
+/// [T-07] ワーカーをバリア停止した状態でコールバック内部から独立した COMMIT を送信・キャンセルして Err で戻り、
+/// clear().await が lock_handle().await で待機中にワーカーを再開しても保留中 COMMIT を拒否し、
+/// ロールバック後に接続再利用できること（#17）
 #[tokio::test]
 async fn blocks_queued_direct_commit_when_callback_internally_cancels_sql_future_and_returns_error() {
     use sqlx::SqlitePool;
+    use std::future::Future;
+    use std::task::{Context, Poll};
     use v2_core::error::DbOperationError;
 
     let db: TestDb = TestDb::new().await;
@@ -960,6 +1082,11 @@ async fn blocks_queued_direct_commit_when_callback_internally_cancels_sql_future
     let single_cfg: V2SqliteConfig = V2SqliteConfig::new(db.db_path()).with_max_connections(1);
     let single_pool: SqlitePool = connect_pool(&single_cfg).await.expect("connect pool");
 
+    let (entered_rx, mut release_guard): (std::sync::mpsc::Receiver<()>, WorkerReleaseGuard) = {
+        let mut setup_conn = single_pool.acquire().await.expect("acquire setup conn");
+        register_test_block_function(&mut setup_conn).await
+    };
+
     let manager: TransactionManager = TransactionManager::new(
         single_pool.clone(),
         clock,
@@ -967,35 +1094,62 @@ async fn blocks_queued_direct_commit_when_callback_internally_cancels_sql_future
         journal,
     );
 
-    let err: CoreError = manager
-        .execute_write(
-            "InnerCancelDirectCommit",
-            LogContext::empty(),
-            move |wtx| {
-                let t: String = ts_str.clone();
-                Box::pin(async move {
-                    sqlx::query(
-                        "INSERT INTO users (username, email_hash, password_hash, created_at, updated_at) \
-                         VALUES ('inner_cancel_u', 'ic_e', 'ic_p', ?, ?)",
-                    )
-                    .bind(&t)
-                    .bind(&t)
-                    .execute(wtx.conn())
-                    .await
-                    .map_err(CoreError::from_sqlx)?;
+    let callback_returned: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+    let returned_flag: Arc<AtomicBool> = Arc::clone(&callback_returned);
 
-                    // 独立した "COMMIT" コマンドをワーカーキューへ積み、未実行のままキャンセルして Err で戻る。
-                    // clear().await が conn.lock_handle().await でワーカー完了を待つ間もガードが維持されるため、
-                    // ワーカーが独立 COMMIT へ到達しても SQLITE_DENY で拒否される。
-                    enqueue_busy_then_independent_commit_unexecuted(wtx.conn()).await;
-                    Err::<WriteAction<()>, CoreError>(CoreError::DbOperation(DbOperationError {
-                        sqlite_code: None,
-                        is_busy: false,
-                        message: "callback internally cancelled independent COMMIT".to_string(),
-                    }))
-                })
-            },
-        )
+    let mut pinned = Box::pin(manager.execute_write(
+        "InnerCancelDirectCommit",
+        LogContext::empty(),
+        move |wtx| {
+            let t: String = ts_str.clone();
+            let flag: Arc<AtomicBool> = Arc::clone(&returned_flag);
+            Box::pin(async move {
+                sqlx::query(
+                    "INSERT INTO users (username, email_hash, password_hash, created_at, updated_at) \
+                     VALUES ('inner_cancel_u', 'ic_e', 'ic_p', ?, ?)",
+                )
+                .bind(&t)
+                .bind(&t)
+                .execute(wtx.conn())
+                .await
+                .map_err(CoreError::from_sqlx)?;
+
+                // ワーカーを物理停止した状態で独立 "COMMIT" をキューへ積み、未実行のままキャンセルして Err で戻る。
+                enqueue_blocked_worker_then_independent_commit_unexecuted(wtx.conn(), entered_rx)
+                    .await;
+                flag.store(true, Ordering::Release);
+                Err::<WriteAction<()>, CoreError>(CoreError::DbOperation(DbOperationError {
+                    sqlite_code: None,
+                    is_busy: false,
+                    message: "callback internally cancelled independent COMMIT".to_string(),
+                }))
+            })
+        },
+    ));
+
+    // 1. コールバックが Err を返し、TransactionManager が auth_guard.clear().await（lock_handle().await）
+    //    に突入して Poll::Pending で停止した状態まで決定的に進める。
+    let waiting_in_clear: bool = std::future::poll_fn(|cx: &mut Context<'_>| {
+        match pinned.as_mut().poll(cx) {
+            Poll::Pending => {
+                if callback_returned.load(Ordering::Acquire) {
+                    Poll::Ready(true)
+                } else {
+                    Poll::Pending
+                }
+            }
+            Poll::Ready(res) => {
+                panic!("expected execute_write to wait inside clear().await while worker is paused, got {res:?}")
+            }
+        }
+    })
+    .await;
+    assert!(waiting_in_clear);
+
+    // 2. clear().await 待機中（ワーカー停止中・独立 COMMIT 未実行）の時点でワーカーを再開する。
+    release_guard.release();
+
+    let err: CoreError = pinned
         .await
         .expect_err("inner-cancelled callback must fail and roll back");
 
