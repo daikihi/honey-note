@@ -3,7 +3,7 @@
 //! 検証対象:
 //! - T-03 / T-04: Domain 値オブジェクト群の `Some` / `None`・境界値・JST `+09:00`・日付のみ Round-trip
 //! - T-05: DB へ直接挿入した破損値（未 Trim・NFD・制御文字・UTC 日時・不正購入日・未知 enum 等）を
-//!         自動修復せず `DataIntegrityError` として拒否すること
+//!   自動修復せず `DataIntegrityError` として拒否すること
 //! - T-14: `user_management_number` の同一ユーザー重複拒否（大文字/小文字区別）・別ユーザー許容・複数 `NULL` 許容
 
 mod common;

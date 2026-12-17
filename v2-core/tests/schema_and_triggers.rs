@@ -2,11 +2,11 @@
 //!
 //! 検証対象:
 //! - T-01: `journal_mode=WAL`, `synchronous=FULL`, `foreign_keys=ON`, `busy_timeout=5000`,
-//!         全テーブル `STRICT` 型検証（`3091` / `20`）、FK 制約、都道府県テーブル制約、
-//!         `CASCADE`/`SET NULL` および UTC `CURRENT_TIMESTAMP` の全面排除、空観察禁止。
+//!   全テーブル `STRICT` 型検証（`3091` / `20`）、FK 制約、都道府県テーブル制約、
+//!   `CASCADE`/`SET NULL` および UTC `CURRENT_TIMESTAMP` の全面排除、空観察禁止。
 //! - T-02: 全 18 業務テーブルの `PRAGMA table_info` ⇔ 監査トリガー（`AFTER INSERT / UPDATE / DELETE`）
-//!         自動構造照合、意図的 1 カラム追加による乖離検知の自己検証、未分類テーブル検知、
-//!         単一 PK／複合 PK の実変更捕捉、`replay_mode = 1` 抑制。
+//!   自動構造照合、意図的 1 カラム追加による乖離検知の自己検証、未分類テーブル検知、
+//!   単一 PK／複合 PK の実変更捕捉、`replay_mode = 1` 抑制。
 
 mod common;
 
