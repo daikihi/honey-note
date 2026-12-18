@@ -12,6 +12,10 @@ use std::fmt;
 pub enum ErrorCode {
     #[serde(rename = "DTO_VALIDATION_ERROR")]
     DtoValidationError,
+    #[serde(rename = "AUTHENTICATION_ERROR")]
+    AuthenticationError,
+    #[serde(rename = "AUTHORIZATION_ERROR")]
+    AuthorizationError,
     #[serde(rename = "DOMAIN_VALIDATION_ERROR")]
     DomainValidationError,
     #[serde(rename = "DAO_CONVERSION_ERROR")]
@@ -35,6 +39,8 @@ impl ErrorCode {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::DtoValidationError => "DTO_VALIDATION_ERROR",
+            Self::AuthenticationError => "AUTHENTICATION_ERROR",
+            Self::AuthorizationError => "AUTHORIZATION_ERROR",
             Self::DomainValidationError => "DOMAIN_VALIDATION_ERROR",
             Self::DaoConversionError => "DAO_CONVERSION_ERROR",
             Self::DbConstraintError => "DB_CONSTRAINT_ERROR",
@@ -61,8 +67,10 @@ mod tests {
     /// 全 ErrorCode バリアントが重複のない安定文字列コードと JSON 表現を持つこと
     #[test]
     fn all_error_codes_have_unique_stable_strings() {
-        let all: [ErrorCode; 9] = [
+        let all: [ErrorCode; 11] = [
             ErrorCode::DtoValidationError,
+            ErrorCode::AuthenticationError,
+            ErrorCode::AuthorizationError,
             ErrorCode::DomainValidationError,
             ErrorCode::DaoConversionError,
             ErrorCode::DbConstraintError,

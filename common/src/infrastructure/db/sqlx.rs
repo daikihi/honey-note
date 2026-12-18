@@ -4,9 +4,11 @@ pub mod honey;
 pub mod prefecture;
 pub mod user;
 
+#[cfg(not(test))]
 use once_cell::sync::OnceCell;
 use sqlx::SqlitePool;
 
+#[cfg(not(test))]
 static POOL: OnceCell<SqlitePool> = OnceCell::new();
 
 pub fn get_sqlite_pool(path: String) -> sqlx::SqlitePool {

@@ -8,6 +8,90 @@ pub struct Server {
     pub database_url: String,
     #[serde(default)]
     pub rate_limit: RateLimit,
+    /// HoneyNote v2 API 用の任意設定。未指定時は v1 のみで起動する。
+    #[serde(default)]
+    pub v2: Option<V2ServerConfig>,
+}
+
+/// HoneyNote v2 API 起動設定（`[v2]` セクション）。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct V2ServerConfig {
+    /// v2 専用 SQLite データベースファイルのパス（`sqlite://` URI ではなくファイルパス）。
+    #[serde(deserialize_with = "deserialize_v2_database_path")]
+    pub database_path: String,
+    /// v2 運用ログ（`application.jsonl`）の出力ファイルパス。
+    #[serde(deserialize_with = "deserialize_non_empty_string")]
+    pub operation_log_path: String,
+    /// 追加で許可するオリジン一覧（既定は空。`PublicScheme + Host` の同一オリジンは常に許可）。
+    #[serde(default, deserialize_with = "deserialize_allowed_origins")]
+    pub allowed_origins: Vec<String>,
+}
+
+fn deserialize_non_empty_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value: String = String::deserialize(deserializer)?;
+    if value.trim().is_empty() {
+        return Err(serde::de::Error::custom("空文字列は指定できません"));
+    }
+    Ok(value)
+}
+
+fn deserialize_v2_database_path<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value: String = deserialize_non_empty_string(deserializer)?;
+    let lower: String = value.trim().to_ascii_lowercase();
+    if lower.starts_with("sqlite:") {
+        return Err(serde::de::Error::custom(
+            "v2.database_path には sqlite:// URI ではなくファイルパスを指定してください",
+        ));
+    }
+    Ok(value)
+}
+
+fn deserialize_allowed_origins<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw_list: Vec<String> = Vec::<String>::deserialize(deserializer)?;
+    let mut normalized: Vec<String> = Vec::with_capacity(raw_list.len());
+    for raw in raw_list {
+        let trimmed: &str = raw.trim();
+        if !is_valid_http_origin(trimmed) {
+            return Err(serde::de::Error::custom(format!(
+                "v2.allowed_origins に不正なオリジンが指定されています: '{trimmed}'（http:// または https:// のスキーム＋ホスト[:ポート] のみ指定可能）"
+            )));
+        }
+        normalized.push(trimmed.to_ascii_lowercase());
+    }
+    Ok(normalized)
+}
+
+fn is_valid_http_origin(origin: &str) -> bool {
+    if origin.is_empty() || origin == "null" || origin == "*" || origin.ends_with('/') {
+        return false;
+    }
+    let rest: &str = if let Some(r) = origin.strip_prefix("http://") {
+        r
+    } else if let Some(r) = origin.strip_prefix("https://") {
+        r
+    } else {
+        return false;
+    };
+    if rest.is_empty()
+        || rest.contains('@')
+        || rest.contains('/')
+        || rest.contains('?')
+        || rest.contains('#')
+        || rest.chars().any(|c: char| c.is_whitespace())
+    {
+        return false;
+    }
+    true
 }
 
 /// 環境別のレート制限。未設定の値は従来の制限を引き継ぐ。
@@ -115,6 +199,7 @@ mod tests {
         assert_eq!(local.database_url, "sqlite://resources/db/honey_note.db");
         assert_eq!(local.rate_limit.request_interval_ms, 100);
         assert_eq!(local.rate_limit.burst_size, 60);
+        assert!(local.v2.is_none());
 
         let prod = load_config_from_path(&format!("{config_dir}/prod.example.toml")).unwrap();
         assert_eq!(prod.host_name, "127.0.0.1");
@@ -125,6 +210,7 @@ mod tests {
         );
         assert_eq!(prod.rate_limit.request_interval_ms, 2000);
         assert_eq!(prod.rate_limit.burst_size, 20);
+        assert!(prod.v2.is_none());
     }
 
     #[test]
@@ -165,6 +251,47 @@ mod tests {
                     .to_string();
                 assert!(error.contains(field), "{field} = {value}: {error}");
             }
+        }
+    }
+
+    /// 任意の [v2] セクションが正しく読み込まれ、空パスや必須欠落・未知キーを拒否すること
+    #[test]
+    fn parses_optional_v2_section_and_rejects_invalid_values() {
+        let minimal: Server = config_with_rate_limit(
+            "[v2]\ndatabase_path = \"resources/db_v2/honey_note_v2.db\"\noperation_log_path = \"logs/v2/application.jsonl\"",
+        )
+        .expect("valid v2 section");
+        let v2: super::V2ServerConfig = minimal.v2.expect("v2 config present");
+        assert_eq!(v2.database_path, "resources/db_v2/honey_note_v2.db");
+        assert_eq!(v2.operation_log_path, "logs/v2/application.jsonl");
+        assert!(v2.allowed_origins.is_empty());
+
+        let with_origins: Server = config_with_rate_limit(
+            "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"a.jsonl\"\nallowed_origins = [\"http://127.0.0.1:3000\"]",
+        )
+        .expect("valid v2 with origins");
+        assert_eq!(
+            with_origins.v2.expect("v2 present").allowed_origins,
+            vec!["http://127.0.0.1:3000".to_string()]
+        );
+
+        for invalid in [
+            "[v2]\ndatabase_path = \"a.db\"",
+            "[v2]\ndatabase_path = \"  \"\noperation_log_path = \"a.jsonl\"",
+            "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"\"\n",
+            "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"a.jsonl\"\nunknown = 1",
+            "[v2]\ndatabase_path = \"sqlite://a.db\"\noperation_log_path = \"a.jsonl\"",
+            "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"a.jsonl\"\nallowed_origins = [\"*\"]",
+            "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"a.jsonl\"\nallowed_origins = [\"null\"]",
+            "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"a.jsonl\"\nallowed_origins = [\"http://127.0.0.1:3000/\"]",
+            "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"a.jsonl\"\nallowed_origins = [\"http://user@127.0.0.1:3000\"]",
+            "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"a.jsonl\"\nallowed_origins = [\"ftp://example.com\"]",
+            "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"a.jsonl\"\nallowed_origins = [\"http://example.com/path\"]",
+        ] {
+            assert!(
+                config_with_rate_limit(invalid).is_err(),
+                "expected rejection for:\n{invalid}"
+            );
         }
     }
 }
