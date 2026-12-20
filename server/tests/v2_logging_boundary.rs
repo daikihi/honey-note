@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::json;
 use server::v2::auth::{require_owner, AuthenticatedV2User};
 use server::v2::extractors::StrictJson;
-use server::v2::middleware::{build_session_middleware, HttpRequestContext, X_REQUEST_ID_HEADER};
+use server::v2::middleware::{HttpRequestContext, X_REQUEST_ID_HEADER};
 use server::v2::{configure_v2_routes, configure_v2_routes_with_extra, DEFAULT_V2_MAX_BODY_BYTES};
 use std::fs;
 use std::path::PathBuf;
@@ -57,17 +57,13 @@ async fn records_request_received_and_rejected_on_all_failure_paths() {
     env.insert_user(2, "bob", "b@example.com", "pw", None, None)
         .await;
 
-    let app = test::init_service(
-        App::new()
-            .wrap(build_session_middleware(env.session_key.clone(), false))
-            .configure(|cfg| {
-                configure_v2_routes_with_extra(cfg, env.state.clone(), |extra| {
-                    extra
-                        .route("/_test/sample", web::post().to(sample_handler))
-                        .route("/_test/items/{owner_id}", web::get().to(owned_handler));
-                });
-            }),
-    )
+    let app = test::init_service(App::new().configure(|cfg| {
+        configure_v2_routes_with_extra(cfg, env.state.clone(), |extra| {
+            extra
+                .route("/_test/sample", web::post().to(sample_handler))
+                .route("/_test/items/{owner_id}", web::get().to(owned_handler));
+        });
+    }))
     .await;
 
     let logger: &Arc<InMemoryOperationLogger> = env.memory_logger.as_ref().expect("in-memory logger");
@@ -287,13 +283,9 @@ async fn never_leaks_secrets_into_operation_log_file() {
     env.insert_user(1, "alice", secret_email, secret_password, None, None)
         .await;
 
-    let app = test::init_service(
-        App::new()
-            .wrap(build_session_middleware(env.session_key.clone(), false))
-            .configure(|cfg| {
-                configure_v2_routes(cfg, env.state.clone());
-            }),
-    )
+    let app = test::init_service(App::new().configure(|cfg| {
+        configure_v2_routes(cfg, env.state.clone());
+    }))
     .await;
 
     let mut client: V2TestClient = V2TestClient::new("localhost:8080", "http://localhost:8080");

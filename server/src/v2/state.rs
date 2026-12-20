@@ -5,6 +5,7 @@
 //!   Actix-web の `web::Data<V2AppState>` として各ミドルウェア・抽出子・ハンドラへ供給する。
 
 use crate::v2::config::V2SecurityConfig;
+use actix_web::cookie::Key;
 use sqlx::SqlitePool;
 use std::sync::Arc;
 use v2_core::clock::Clock;
@@ -17,6 +18,8 @@ pub struct V2AppState {
     clock: Arc<dyn Clock>,
     operation_logger: Arc<dyn OperationLogger>,
     security: Arc<V2SecurityConfig>,
+    session_key: Key,
+    cookie_secure: bool,
 }
 
 impl V2AppState {
@@ -26,12 +29,16 @@ impl V2AppState {
         clock: Arc<dyn Clock>,
         operation_logger: Arc<dyn OperationLogger>,
         security: V2SecurityConfig,
+        session_key: Key,
+        cookie_secure: bool,
     ) -> Self {
         Self {
             pool,
             clock,
             operation_logger,
             security: Arc::new(security),
+            session_key,
+            cookie_secure,
         }
     }
 
@@ -53,6 +60,16 @@ impl V2AppState {
     /// セキュリティ設定への参照を返す。
     pub fn security(&self) -> &Arc<V2SecurityConfig> {
         &self.security
+    }
+
+    /// v2 専用セッション Cookie の署名・暗号化鍵を返す。
+    pub fn session_key(&self) -> &Key {
+        &self.session_key
+    }
+
+    /// v2 専用セッション Cookie に `Secure` 属性を付与するかどうかを返す。
+    pub const fn cookie_secure(&self) -> bool {
+        self.cookie_secure
     }
 
     /// `EventEnvelope` を構築して `OperationLogger` へ記録する。

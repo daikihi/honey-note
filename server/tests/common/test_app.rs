@@ -32,8 +32,17 @@ pub struct V2TestEnv {
 }
 
 impl V2TestEnv {
-    /// `InMemoryOperationLogger` を用いるテスト環境を構築する。
+    /// `InMemoryOperationLogger` を用いるテスト環境を構築する（`cookie_secure = false`）。
     pub async fn new_in_memory(public_scheme: &str, allowed_origins: Vec<String>) -> Self {
+        Self::new_in_memory_with_cookie_secure(public_scheme, allowed_origins, false).await
+    }
+
+    /// `cookie_secure` を明示指定して `InMemoryOperationLogger` のテスト環境を構築する。
+    pub async fn new_in_memory_with_cookie_secure(
+        public_scheme: &str,
+        allowed_origins: Vec<String>,
+        cookie_secure: bool,
+    ) -> Self {
         let temp_dir: TempDir = TempDir::new().expect("create temp dir");
         let pool: SqlitePool = init_pool(&temp_dir).await;
         let clock: Arc<FixedJstClock> = Arc::new(FixedJstClock::new(
@@ -42,7 +51,15 @@ impl V2TestEnv {
         let logger: Arc<InMemoryOperationLogger> = Arc::new(InMemoryOperationLogger::new());
         let logger_dyn: Arc<dyn OperationLogger> = logger.clone();
         let security: V2SecurityConfig = V2SecurityConfig::new(public_scheme, allowed_origins);
-        let state: V2AppState = V2AppState::new(pool.clone(), clock.clone(), logger_dyn, security);
+        let session_key: Key = Key::from(&[7_u8; 64]);
+        let state: V2AppState = V2AppState::new(
+            pool.clone(),
+            clock.clone(),
+            logger_dyn,
+            security,
+            session_key.clone(),
+            cookie_secure,
+        );
 
         Self {
             _temp_dir: temp_dir,
@@ -51,7 +68,7 @@ impl V2TestEnv {
             memory_logger: Some(logger),
             log_file_path: None,
             state,
-            session_key: Key::from(&[7_u8; 64]),
+            session_key,
         }
     }
 
@@ -68,7 +85,15 @@ impl V2TestEnv {
         );
         let logger_dyn: Arc<dyn OperationLogger> = logger;
         let security: V2SecurityConfig = V2SecurityConfig::new(public_scheme, allowed_origins);
-        let state: V2AppState = V2AppState::new(pool.clone(), clock.clone(), logger_dyn, security);
+        let session_key: Key = Key::from(&[9_u8; 64]);
+        let state: V2AppState = V2AppState::new(
+            pool.clone(),
+            clock.clone(),
+            logger_dyn,
+            security,
+            session_key.clone(),
+            false,
+        );
 
         Self {
             _temp_dir: temp_dir,
@@ -77,7 +102,7 @@ impl V2TestEnv {
             memory_logger: None,
             log_file_path: Some(log_file_path),
             state,
-            session_key: Key::from(&[9_u8; 64]),
+            session_key,
         }
     }
 

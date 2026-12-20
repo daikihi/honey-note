@@ -63,13 +63,11 @@ impl V2SecurityConfig {
         };
 
         if let Some(host_header) = single_host_header(headers) {
-            let expected_same_origin: String = format!(
-                "{}://{}",
-                self.public_scheme,
-                host_header.to_ascii_lowercase()
-            );
-            if canonical_origin == expected_same_origin {
-                return true;
+            let candidate_same_origin: String = format!("{}://{}", self.public_scheme, host_header);
+            if let Some(expected_same_origin) = parse_canonical_origin(&candidate_same_origin) {
+                if canonical_origin == expected_same_origin {
+                    return true;
+                }
             }
         }
 
@@ -77,7 +75,8 @@ impl V2SecurityConfig {
     }
 }
 
-/// `Origin` 文字列を検証し、正規化済み `scheme://host[:port]`（小文字）を返す。
+/// `Origin` 文字列を検証し、標準ポート（`http` の 80、`https` の 443）を省略した
+/// 正規化済み `scheme://host[:port]`（小文字）を返す。
 fn parse_canonical_origin(raw_origin: &str) -> Option<String> {
     if raw_origin.is_empty()
         || raw_origin == "null"
@@ -88,12 +87,20 @@ fn parse_canonical_origin(raw_origin: &str) -> Option<String> {
     }
     let origin_uri: Uri = raw_origin.parse::<Uri>().ok()?;
     let origin_scheme: &str = origin_uri.scheme_str()?;
-    if !origin_scheme.eq_ignore_ascii_case("http") && !origin_scheme.eq_ignore_ascii_case("https") {
+    let scheme_lower: &str = if origin_scheme.eq_ignore_ascii_case("http") {
+        "http"
+    } else if origin_scheme.eq_ignore_ascii_case("https") {
+        "https"
+    } else {
         return None;
-    }
+    };
     let origin_authority = origin_uri.authority()?;
     let authority_str: &str = origin_authority.as_str();
-    if authority_str.is_empty() || authority_str.contains('@') {
+    if authority_str.is_empty() || authority_str.contains('@') || authority_str.ends_with(':') {
+        return None;
+    }
+    let host: &str = origin_authority.host();
+    if host.is_empty() {
         return None;
     }
     if let Some(path_and_query) = origin_uri.path_and_query() {
@@ -102,11 +109,15 @@ fn parse_canonical_origin(raw_origin: &str) -> Option<String> {
             return None;
         }
     }
-    Some(format!(
-        "{}://{}",
-        origin_scheme.to_ascii_lowercase(),
-        authority_str.to_ascii_lowercase()
-    ))
+
+    let host_lower: String = host.to_ascii_lowercase();
+    let port: Option<u16> = origin_authority.port_u16();
+    let is_default_port: bool = matches!((scheme_lower, port), ("http", Some(80)) | ("https", Some(443)));
+
+    match port {
+        Some(p) if !is_default_port => Some(format!("{scheme_lower}://{host_lower}:{p}")),
+        _ => Some(format!("{scheme_lower}://{host_lower}")),
+    }
 }
 
 /// `Host` ヘッダがちょうど 1 件のみ存在する場合にその値を返す（複数 `Host` は拒否）。
@@ -184,5 +195,43 @@ mod tests {
         assert!(!cfg.is_origin_allowed("http://localhost:8080", &headers));
         assert!(!cfg.is_origin_allowed("http://bad.example", &headers));
         assert!(!cfg.is_origin_allowed("null", &headers));
+    }
+
+    /// 標準ポート（http:80 / https:443）の明示・省略を正規化して照合し、非標準ポートは区別すること
+    #[test]
+    fn normalizes_default_ports_and_preserves_non_default_ports() {
+        let https_cfg: V2SecurityConfig = V2SecurityConfig::new(
+            "https",
+            vec![
+                "https://ui.example:443".to_string(),
+                "http://local-ui.example:80".to_string(),
+                "https://custom.example:8443".to_string(),
+            ],
+        );
+        let https_headers_no_port: HeaderMap = headers_with_host("api.example");
+        let https_headers_with_443: HeaderMap = headers_with_host("api.example:443");
+
+        // allowed_origins 側で :443 / :80 を明示しても、省略形 Origin と一致すること
+        assert!(https_cfg.is_origin_allowed("https://ui.example", &https_headers_no_port));
+        assert!(https_cfg.is_origin_allowed("https://ui.example:443", &https_headers_no_port));
+        assert!(https_cfg.is_origin_allowed("http://local-ui.example", &https_headers_no_port));
+        assert!(https_cfg.is_origin_allowed("http://local-ui.example:80", &https_headers_no_port));
+
+        // 同一オリジン判定でも Host と Origin の :443 省略／明示が一致すること
+        assert!(https_cfg.is_origin_allowed("https://api.example", &https_headers_with_443));
+        assert!(https_cfg.is_origin_allowed("https://api.example:443", &https_headers_no_port));
+
+        // 非標準ポートやスキーム違いのポートは保持して区別すること
+        assert!(https_cfg.is_origin_allowed("https://custom.example:8443", &https_headers_no_port));
+        assert!(!https_cfg.is_origin_allowed("https://custom.example", &https_headers_no_port));
+        assert!(!https_cfg.is_origin_allowed("https://ui.example:80", &https_headers_no_port));
+        assert!(!https_cfg.is_origin_allowed("http://local-ui.example:443", &https_headers_no_port));
+
+        // HTTP 同一オリジンでの :80 省略／明示
+        let http_cfg: V2SecurityConfig = V2SecurityConfig::new("http", vec![]);
+        let http_headers_with_80: HeaderMap = headers_with_host("localhost:80");
+        assert!(http_cfg.is_origin_allowed("http://localhost", &http_headers_with_80));
+        assert!(http_cfg.is_origin_allowed("http://localhost:80", &headers_with_host("localhost")));
+        assert!(!http_cfg.is_origin_allowed("http://localhost:8080", &headers_with_host("localhost")));
     }
 }

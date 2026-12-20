@@ -13,4 +13,7 @@ pub use cors::build_v2_cors;
 pub use csrf::CsrfOriginMiddleware;
 pub use request_context::{HttpRequestContext, X_REQUEST_ID_HEADER};
 pub use request_logging::RequestLoggingMiddleware;
-pub use session::{build_session_middleware, SESSION_COOKIE_NAME};
+pub use session::{
+    build_v1_session_middleware, build_v2_session_middleware, V1_SESSION_COOKIE_NAME,
+    V2_SESSION_COOKIE_NAME,
+};

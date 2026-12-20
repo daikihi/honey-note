@@ -12,7 +12,7 @@ use actix_web::cookie::Key;
 use actix_web::{middleware::Logger, web, App, HttpServer};
 use common::libs::config::models::server::{load_config, RateLimit};
 use controllers::auth_controller::PublicScheme;
-use server::v2::middleware::build_session_middleware;
+use server::v2::middleware::build_v1_session_middleware;
 use server::v2::{configure_v2_routes, V2AppState, V2SecurityConfig};
 use std::sync::Arc;
 use v2_core::clock::SystemJstClock;
@@ -177,7 +177,14 @@ async fn main() -> std::io::Result<()> {
         let v2_security: V2SecurityConfig =
             V2SecurityConfig::new(public_scheme, v2_cfg.allowed_origins.clone());
         log::info!("HoneyNote v2 API を /honey-note/api/v2 で有効化しました");
-        Some(V2AppState::new(v2_pool, v2_clock, v2_logger, v2_security))
+        Some(V2AppState::new(
+            v2_pool,
+            v2_clock,
+            v2_logger,
+            v2_security,
+            secret_key.clone(),
+            is_production,
+        ))
     } else {
         None
     };
@@ -186,17 +193,20 @@ async fn main() -> std::io::Result<()> {
         App::new()
             .app_data(web::Data::new(pool.clone()))
             .app_data(web::Data::new(PublicScheme(public_scheme)))
-            .wrap(build_session_middleware(secret_key.clone(), is_production))
             .wrap(Logger::default())
             .wrap(Governor::new(&governor_conf))
             .configure(|cfg: &mut web::ServiceConfig| {
-                // v2 スコープは v1 向け Cors::permissive() の外側に先に登録し、厳格 CORS を適用する。
+                // v2 スコープは専用セッション Cookie（honey_note_v2_session）と厳格 CORS を内包して先登録する。
                 if let Some(ref state) = v2_state {
                     configure_v2_routes(cfg, state.clone());
                 }
             })
             .service(
                 web::scope("")
+                    .wrap(build_v1_session_middleware(
+                        secret_key.clone(),
+                        is_production,
+                    ))
                     .wrap(Cors::permissive())
                     .configure(configure_routes),
             )

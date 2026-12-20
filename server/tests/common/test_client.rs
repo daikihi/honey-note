@@ -6,7 +6,7 @@ use actix_web::cookie::Cookie;
 use actix_web::http::header::{CONTENT_TYPE, HOST, ORIGIN};
 use actix_web::test::TestRequest;
 use serde::Serialize;
-use server::v2::middleware::SESSION_COOKIE_NAME;
+use server::v2::middleware::V2_SESSION_COOKIE_NAME;
 
 /// セッション Cookie と既定 `Host` / `Origin` を保持するテスト用リクエストビルダ。
 #[derive(Debug, Clone)]
@@ -26,14 +26,14 @@ impl V2TestClient {
         }
     }
 
-    /// レスポンスに含まれる `honey_note_session` の `Set-Cookie` をクライアントへ反映する。
+    /// レスポンスに含まれる `honey_note_v2_session` の `Set-Cookie` をクライアントへ反映する。
     pub fn capture_session_cookie<B>(
         &mut self,
         response: &actix_web::HttpResponse<B>,
     ) -> Option<Cookie<'static>> {
         let found: Option<Cookie<'static>> = response
             .cookies()
-            .find(|c: &Cookie<'_>| c.name() == SESSION_COOKIE_NAME)
+            .find(|c: &Cookie<'_>| c.name() == V2_SESSION_COOKIE_NAME)
             .map(|c: Cookie<'_>| c.into_owned());
         if let Some(ref cookie) = found {
             if cookie.value().is_empty()

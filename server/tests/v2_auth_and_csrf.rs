@@ -20,9 +20,15 @@ use serde::Deserialize;
 use serde_json::json;
 use server::v2::auth::{require_owner, AuthenticatedV2User};
 use server::v2::extractors::StrictJson;
-use server::v2::middleware::{build_session_middleware, HttpRequestContext, X_REQUEST_ID_HEADER};
-use server::v2::{configure_v2_routes, configure_v2_routes_with_extra, DEFAULT_V2_MAX_BODY_BYTES};
+use server::v2::middleware::{
+    build_v1_session_middleware, HttpRequestContext, V1_SESSION_COOKIE_NAME,
+    V2_SESSION_COOKIE_NAME, X_REQUEST_ID_HEADER,
+};
+use server::v2::{
+    configure_v2_routes, configure_v2_routes_with_extra, DEFAULT_V2_MAX_BODY_BYTES, V2_API_PREFIX,
+};
 use v2_core::domain::id::UserId;
+use v2_core::logging::{EventEnvelope, LogEvent};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -52,6 +58,13 @@ async fn issue_v1_session_handler(session: Session) -> HttpResponse {
     HttpResponse::Ok().finish()
 }
 
+async fn check_v1_session_handler(session: Session) -> HttpResponse {
+    match session.get::<SessionData>("user") {
+        Ok(Some(data)) => HttpResponse::Ok().json(json!({ "user_id": data.user_id })),
+        _ => HttpResponse::Unauthorized().finish(),
+    }
+}
+
 fn header_str<'a, B>(res: &'a actix_web::dev::ServiceResponse<B>, name: &str) -> Option<&'a str> {
     res.headers()
         .get(name)
@@ -63,9 +76,7 @@ fn header_str<'a, B>(res: &'a actix_web::dev::ServiceResponse<B>, name: &str) ->
 async fn rejects_unauthenticated_access_to_me() {
     let env: V2TestEnv = V2TestEnv::new_in_memory("http", vec![]).await;
     let app = test::init_service(
-        App::new()
-            .wrap(build_session_middleware(env.session_key.clone(), false))
-            .configure(|cfg| configure_v2_routes(cfg, env.state.clone())),
+        App::new().configure(|cfg| configure_v2_routes(cfg, env.state.clone())),
     )
     .await;
 
@@ -97,9 +108,7 @@ async fn login_sets_cookie_attributes_and_allows_me_and_logout() {
     .await;
 
     let app = test::init_service(
-        App::new()
-            .wrap(build_session_middleware(env.session_key.clone(), false))
-            .configure(|cfg| configure_v2_routes(cfg, env.state.clone())),
+        App::new().configure(|cfg| configure_v2_routes(cfg, env.state.clone())),
     )
     .await;
 
@@ -118,6 +127,8 @@ async fn login_sets_cookie_attributes_and_allows_me_and_logout() {
     let issued_cookie: Cookie<'static> = client
         .capture_session_cookie(login_res.response())
         .expect("session cookie issued");
+    assert_eq!(issued_cookie.name(), V2_SESSION_COOKIE_NAME);
+    assert_eq!(issued_cookie.path(), Some(V2_API_PREFIX));
     assert_eq!(issued_cookie.http_only(), Some(true));
     assert_eq!(issued_cookie.same_site(), Some(SameSite::Lax));
     // ローカルモードでは Set-Cookie に Secure 属性が付かないため None になる。
@@ -171,9 +182,7 @@ async fn rejects_invalid_credentials_and_terminated_user_login() {
     .await;
 
     let app = test::init_service(
-        App::new()
-            .wrap(build_session_middleware(env.session_key.clone(), false))
-            .configure(|cfg| configure_v2_routes(cfg, env.state.clone())),
+        App::new().configure(|cfg| configure_v2_routes(cfg, env.state.clone())),
     )
     .await;
     let client: V2TestClient = V2TestClient::new("localhost:8080", "http://localhost:8080");
@@ -211,9 +220,7 @@ async fn purges_session_cookie_for_terminated_and_deleted_users() {
         .await;
 
     let app = test::init_service(
-        App::new()
-            .wrap(build_session_middleware(env.session_key.clone(), false))
-            .configure(|cfg| configure_v2_routes(cfg, env.state.clone())),
+        App::new().configure(|cfg| configure_v2_routes(cfg, env.state.clone())),
     )
     .await;
 
@@ -285,9 +292,7 @@ async fn rejects_corrupted_user_row_with_500_without_repair() {
         .await;
 
     let app = test::init_service(
-        App::new()
-            .wrap(build_session_middleware(env.session_key.clone(), false))
-            .configure(|cfg| configure_v2_routes(cfg, env.state.clone())),
+        App::new().configure(|cfg| configure_v2_routes(cfg, env.state.clone())),
     )
     .await;
 
@@ -324,15 +329,11 @@ async fn rejects_other_users_resource_with_403() {
     env.insert_user(2, "bob", "b@example.com", "pw", None, None)
         .await;
 
-    let app = test::init_service(
-        App::new()
-            .wrap(build_session_middleware(env.session_key.clone(), false))
-            .configure(|cfg| {
-                configure_v2_routes_with_extra(cfg, env.state.clone(), |extra| {
-                    extra.route("/_test/items/{owner_id}", web::get().to(owned_resource_handler));
-                });
-            }),
-    )
+    let app = test::init_service(App::new().configure(|cfg| {
+        configure_v2_routes_with_extra(cfg, env.state.clone(), |extra| {
+            extra.route("/_test/items/{owner_id}", web::get().to(owned_resource_handler));
+        });
+    }))
     .await;
 
     let mut alice: V2TestClient = V2TestClient::new("localhost:8080", "http://localhost:8080");
@@ -369,21 +370,23 @@ async fn rejects_other_users_resource_with_403() {
 /// 状態変更メソッドで Origin 欠落・不正・null・偽装ヘッダを 403 で拒否し、許可オリジンのみ通すこと
 #[actix_web::test]
 async fn enforces_origin_csrf_on_state_changing_methods() {
-    let env: V2TestEnv =
-        V2TestEnv::new_in_memory("http", vec!["http://127.0.0.1:3000".to_string()]).await;
-    let app = test::init_service(
-        App::new()
-            .wrap(build_session_middleware(env.session_key.clone(), false))
-            .configure(|cfg| {
-                configure_v2_routes_with_extra(cfg, env.state.clone(), |extra| {
-                    extra
-                        .route("/_test/echo", web::post().to(echo_handler))
-                        .route("/_test/echo", web::put().to(echo_handler))
-                        .route("/_test/echo", web::patch().to(echo_handler))
-                        .route("/_test/echo", web::delete().to(echo_handler));
-                });
-            }),
+    let env: V2TestEnv = V2TestEnv::new_in_memory(
+        "http",
+        vec![
+            "http://127.0.0.1:3000".to_string(),
+            "https://ui.example:443".to_string(),
+        ],
     )
+    .await;
+    let app = test::init_service(App::new().configure(|cfg| {
+        configure_v2_routes_with_extra(cfg, env.state.clone(), |extra| {
+            extra
+                .route("/_test/echo", web::post().to(echo_handler))
+                .route("/_test/echo", web::put().to(echo_handler))
+                .route("/_test/echo", web::patch().to(echo_handler))
+                .route("/_test/echo", web::delete().to(echo_handler));
+        });
+    }))
     .await;
 
     // Origin 欠落
@@ -472,8 +475,12 @@ async fn enforces_origin_csrf_on_state_changing_methods() {
     let non_utf8_body: V2ErrorResponse = test::read_body_json(non_utf8).await;
     assert_eq!(non_utf8_body.validation_code, "ORIGIN_INVALID");
 
-    // 同一オリジンおよび明示許可オリジンは通過する
-    for ok_origin in ["http://localhost:8080", "http://127.0.0.1:3000"] {
+    // 同一オリジン・明示許可オリジン・標準ポート正規化（:443 省略形）は通過する
+    for ok_origin in [
+        "http://localhost:8080",
+        "http://127.0.0.1:3000",
+        "https://ui.example",
+    ] {
         let res = test::call_service(
             &app,
             test::TestRequest::patch()
@@ -495,12 +502,16 @@ async fn does_not_leak_permissive_cors_to_v2_while_keeping_v1_permissive() {
     let env: V2TestEnv = V2TestEnv::new_in_memory("http", vec![]).await;
     let app = test::init_service(
         App::new()
-            .wrap(build_session_middleware(env.session_key.clone(), false))
             .configure(|cfg| configure_v2_routes(cfg, env.state.clone()))
-            .service(web::scope("").wrap(Cors::permissive()).route(
-                "/api/v1-dummy",
-                web::get().to(|| async { HttpResponse::Ok().finish() }),
-            )),
+            .service(
+                web::scope("")
+                    .wrap(build_v1_session_middleware(env.session_key.clone(), false))
+                    .wrap(Cors::permissive())
+                    .route(
+                        "/api/v1-dummy",
+                        web::get().to(|| async { HttpResponse::Ok().finish() }),
+                    ),
+            ),
     )
     .await;
 
@@ -541,7 +552,8 @@ async fn does_not_leak_permissive_cors_to_v2_while_keeping_v1_permissive() {
     assert_eq!(v2_post.status(), StatusCode::FORBIDDEN);
     assert!(v2_post.headers().get(ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
 
-    // OPTIONS preflight: 許可外オリジンは ACAO なし、許可オリジンは ACAO + ACAC あり
+    // OPTIONS preflight: 許可外オリジンは ACAO なし・X-Request-Id 付与・ログ記録、
+    // 許可オリジンは ACAO + ACAC あり・X-Request-Id 付与・request.received 記録
     let preflight_bad = test::call_service(
         &app,
         test::TestRequest::default()
@@ -557,6 +569,10 @@ async fn does_not_leak_permissive_cors_to_v2_while_keeping_v1_permissive() {
         .headers()
         .get(ACCESS_CONTROL_ALLOW_ORIGIN)
         .is_none());
+    let preflight_bad_req_id: String = header_str(&preflight_bad, X_REQUEST_ID_HEADER)
+        .expect("preflight rejected must include X-Request-Id")
+        .to_string();
+    let preflight_bad_status: StatusCode = preflight_bad.status();
 
     let preflight_ok = test::call_service(
         &app,
@@ -583,6 +599,37 @@ async fn does_not_leak_permissive_cors_to_v2_while_keeping_v1_permissive() {
             .and_then(|v| v.to_str().ok()),
         Some("true")
     );
+    let preflight_ok_req_id: String = header_str(&preflight_ok, X_REQUEST_ID_HEADER)
+        .expect("preflight ok must include X-Request-Id")
+        .to_string();
+
+    let snapshot: Vec<EventEnvelope> = env
+        .memory_logger
+        .as_ref()
+        .expect("in-memory logger")
+        .snapshot();
+    let ok_events: Vec<&EventEnvelope> = snapshot
+        .iter()
+        .filter(|ev: &&EventEnvelope| {
+            ev.context.http_request_id.as_deref() == Some(preflight_ok_req_id.as_str())
+        })
+        .collect();
+    assert_eq!(ok_events.len(), 1);
+    assert!(matches!(ok_events[0].body, LogEvent::RequestReceived(_)));
+
+    let bad_events: Vec<&EventEnvelope> = snapshot
+        .iter()
+        .filter(|ev: &&EventEnvelope| {
+            ev.context.http_request_id.as_deref() == Some(preflight_bad_req_id.as_str())
+        })
+        .collect();
+    assert!(
+        preflight_bad_status.is_client_error(),
+        "rejected preflight must return 4xx, got {preflight_bad_status}"
+    );
+    assert_eq!(bad_events.len(), 2);
+    assert!(matches!(bad_events[0].body, LogEvent::RequestReceived(_)));
+    assert!(matches!(bad_events[1].body, LogEvent::RequestRejected(_)));
 
     // 許可オリジンからの GET にも ACAO が返る
     let v2_get_ok = test::call_service(
@@ -607,15 +654,11 @@ async fn does_not_leak_permissive_cors_to_v2_while_keeping_v1_permissive() {
 #[actix_web::test]
 async fn enforces_deny_unknown_fields_and_content_type() {
     let env: V2TestEnv = V2TestEnv::new_in_memory("http", vec![]).await;
-    let app = test::init_service(
-        App::new()
-            .wrap(build_session_middleware(env.session_key.clone(), false))
-            .configure(|cfg| {
-                configure_v2_routes_with_extra(cfg, env.state.clone(), |extra| {
-                    extra.route("/_test/echo", web::post().to(echo_handler));
-                });
-            }),
-    )
+    let app = test::init_service(App::new().configure(|cfg| {
+        configure_v2_routes_with_extra(cfg, env.state.clone(), |extra| {
+            extra.route("/_test/echo", web::post().to(echo_handler));
+        });
+    }))
     .await;
 
     let unknown = test::call_service(
@@ -669,15 +712,11 @@ async fn enforces_deny_unknown_fields_and_content_type() {
 #[actix_web::test]
 async fn enforces_exact_16kib_body_size_limit() {
     let env: V2TestEnv = V2TestEnv::new_in_memory("http", vec![]).await;
-    let app = test::init_service(
-        App::new()
-            .wrap(build_session_middleware(env.session_key.clone(), false))
-            .configure(|cfg| {
-                configure_v2_routes_with_extra(cfg, env.state.clone(), |extra| {
-                    extra.route("/_test/echo", web::post().to(echo_handler));
-                });
-            }),
-    )
+    let app = test::init_service(App::new().configure(|cfg| {
+        configure_v2_routes_with_extra(cfg, env.state.clone(), |extra| {
+            extra.route("/_test/echo", web::post().to(echo_handler));
+        });
+    }))
     .await;
 
     let prefix: &str = r#"{"value":""#;
@@ -725,46 +764,166 @@ async fn enforces_exact_16kib_body_size_limit() {
     assert_eq!(body.validation_code, "PAYLOAD_TOO_LARGE");
 }
 
-/// v1 セッションキー（"user"）だけの Cookie では v2 認証を通過できないこと
+/// v1 セッション Cookie（honey_note_session）では v2 認証を通過できず、
+/// v2 の退会拒否・失効・ログアウトでも v1 セッション Cookie が破棄されないこと
 #[actix_web::test]
-async fn v1_session_key_does_not_authenticate_v2() {
+async fn v1_and_v2_session_cookies_are_strictly_isolated() {
     let env: V2TestEnv = V2TestEnv::new_in_memory("http", vec![]).await;
     env.insert_user(1, "alice", "a@example.com", "pw", None, None)
         .await;
-
-    let app = test::init_service(
-        App::new()
-            .wrap(build_session_middleware(env.session_key.clone(), false))
-            .route("/_test/v1-login", web::post().to(issue_v1_session_handler))
-            .configure(|cfg| configure_v2_routes(cfg, env.state.clone())),
+    env.insert_user(
+        2,
+        "expired",
+        "e@example.com",
+        "pw",
+        None,
+        Some("2026-12-18T00:00:00.000+09:00"),
     )
     .await;
 
-    let mut client: V2TestClient = V2TestClient::new("localhost:8080", "http://localhost:8080");
+    let app = test::init_service(
+        App::new()
+            .configure(|cfg| configure_v2_routes(cfg, env.state.clone()))
+            .service(
+                web::scope("")
+                    .wrap(build_v1_session_middleware(env.session_key.clone(), false))
+                    .route("/_test/v1-login", web::post().to(issue_v1_session_handler))
+                    .route("/_test/v1-me", web::get().to(check_v1_session_handler)),
+            ),
+    )
+    .await;
+
+    // 1. v1 ログイン Cookie（honey_note_session）を取得
     let v1_login = test::call_service(
         &app,
         test::TestRequest::post().uri("/_test/v1-login").to_request(),
     )
     .await;
-    client.capture_session_cookie(v1_login.response());
-    assert!(client.cookie.is_some());
+    let v1_cookie: Cookie<'static> = v1_login
+        .response()
+        .cookies()
+        .find(|c: &Cookie<'_>| c.name() == V1_SESSION_COOKIE_NAME)
+        .expect("v1 session cookie issued")
+        .into_owned();
 
-    let me_res =
-        test::call_service(&app, client.get("/honey-note/api/v2/auth/me").to_request()).await;
-    assert_eq!(me_res.status(), StatusCode::UNAUTHORIZED);
+    // v1 Cookie だけでは v2 認証を通過できない
+    let v2_with_v1_only = test::call_service(
+        &app,
+        test::TestRequest::get()
+            .uri("/honey-note/api/v2/auth/me")
+            .insert_header((HOST, "localhost:8080"))
+            .cookie(v1_cookie.clone())
+            .to_request(),
+    )
+    .await;
+    assert_eq!(v2_with_v1_only.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. v1 Cookie を持ったまま v2 の退会済みログインを拒否されても v1 Cookie は触られない
+    let expired_login = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/honey-note/api/v2/auth/login")
+            .insert_header((HOST, "localhost:8080"))
+            .insert_header((ORIGIN, "http://localhost:8080"))
+            .insert_header((CONTENT_TYPE, "application/json"))
+            .cookie(v1_cookie.clone())
+            .set_payload(r#"{"username":"expired","password":"pw"}"#)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(expired_login.status(), StatusCode::UNAUTHORIZED);
+    assert!(
+        expired_login
+            .response()
+            .cookies()
+            .all(|c: Cookie<'_>| c.name() != V1_SESSION_COOKIE_NAME),
+        "v2 rejection must never touch v1 session cookie"
+    );
+
+    // 3. v2 で通常ログイン → v2 退会後の /me 拒否でも v2 Cookie のみ破棄され v1 Cookie は無傷
+    let v2_login = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/honey-note/api/v2/auth/login")
+            .insert_header((HOST, "localhost:8080"))
+            .insert_header((ORIGIN, "http://localhost:8080"))
+            .insert_header((CONTENT_TYPE, "application/json"))
+            .cookie(v1_cookie.clone())
+            .set_payload(r#"{"username":"alice","password":"pw"}"#)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(v2_login.status(), StatusCode::OK);
+    let v2_cookie: Cookie<'static> = v2_login
+        .response()
+        .cookies()
+        .find(|c: &Cookie<'_>| c.name() == V2_SESSION_COOKIE_NAME)
+        .expect("v2 session cookie issued")
+        .into_owned();
+
+    sqlx::query("UPDATE users SET terminated_at = '2026-12-18T00:20:00.000+09:00' WHERE id = 1")
+        .execute(&env.pool)
+        .await
+        .expect("terminate alice");
+
+    let v2_me_expired = test::call_service(
+        &app,
+        test::TestRequest::get()
+            .uri("/honey-note/api/v2/auth/me")
+            .insert_header((HOST, "localhost:8080"))
+            .cookie(v1_cookie.clone())
+            .cookie(v2_cookie.clone())
+            .to_request(),
+    )
+    .await;
+    assert_eq!(v2_me_expired.status(), StatusCode::UNAUTHORIZED);
+    assert!(v2_me_expired
+        .response()
+        .cookies()
+        .any(|c: Cookie<'_>| c.name() == V2_SESSION_COOKIE_NAME));
+    assert!(v2_me_expired
+        .response()
+        .cookies()
+        .all(|c: Cookie<'_>| c.name() != V1_SESSION_COOKIE_NAME));
+
+    // 4. v2 ログアウトでも v1 Cookie には一切触れず、v1 /_test/v1-me は引き続き 200 OK
+    let v2_logout = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/honey-note/api/v2/auth/logout")
+            .insert_header((HOST, "localhost:8080"))
+            .insert_header((ORIGIN, "http://localhost:8080"))
+            .cookie(v1_cookie.clone())
+            .cookie(v2_cookie)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(v2_logout.status(), StatusCode::OK);
+    assert!(v2_logout
+        .response()
+        .cookies()
+        .all(|c: Cookie<'_>| c.name() != V1_SESSION_COOKIE_NAME));
+
+    let v1_still_logged_in = test::call_service(
+        &app,
+        test::TestRequest::get()
+            .uri("/_test/v1-me")
+            .cookie(v1_cookie)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(v1_still_logged_in.status(), StatusCode::OK);
 }
 
 /// 本番モード（is_production = true）では Set-Cookie に Secure 属性が付与されること
 #[actix_web::test]
 async fn sets_secure_cookie_flag_in_production_mode() {
-    let env: V2TestEnv = V2TestEnv::new_in_memory("https", vec![]).await;
+    let env: V2TestEnv = V2TestEnv::new_in_memory_with_cookie_secure("https", vec![], true).await;
     env.insert_user(1, "alice", "a@example.com", "pw", None, None)
         .await;
 
     let app = test::init_service(
-        App::new()
-            .wrap(build_session_middleware(env.session_key.clone(), true))
-            .configure(|cfg| configure_v2_routes(cfg, env.state.clone())),
+        App::new().configure(|cfg| configure_v2_routes(cfg, env.state.clone())),
     )
     .await;
 
@@ -783,6 +942,8 @@ async fn sets_secure_cookie_flag_in_production_mode() {
     let issued_cookie: Cookie<'static> = client
         .capture_session_cookie(login_res.response())
         .expect("session cookie issued");
+    assert_eq!(issued_cookie.name(), V2_SESSION_COOKIE_NAME);
+    assert_eq!(issued_cookie.path(), Some(V2_API_PREFIX));
     assert_eq!(issued_cookie.http_only(), Some(true));
     assert_eq!(issued_cookie.same_site(), Some(SameSite::Lax));
     assert_eq!(issued_cookie.secure(), Some(true));
@@ -793,9 +954,7 @@ async fn sets_secure_cookie_flag_in_production_mode() {
 async fn rejects_logout_without_origin() {
     let env: V2TestEnv = V2TestEnv::new_in_memory("http", vec![]).await;
     let app = test::init_service(
-        App::new()
-            .wrap(build_session_middleware(env.session_key.clone(), false))
-            .configure(|cfg| configure_v2_routes(cfg, env.state.clone())),
+        App::new().configure(|cfg| configure_v2_routes(cfg, env.state.clone())),
     )
     .await;
 
