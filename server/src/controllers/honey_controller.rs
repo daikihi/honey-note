@@ -250,7 +250,7 @@ mod tests {
         .await;
 
         let payload = create_test_request("新しくはちみつ");
-        let session_data =
+        let _session_data =
             common_type::models::session::SessionData::new(1, "testuser".to_string());
         let req = test::TestRequest::put()
             .uri("/honey-note/api/honey/new")
@@ -306,7 +306,7 @@ mod tests {
             .uri("/honey-note/api/honey/new")
             .set_json(&payload)
             .to_request();
-        let resp1 = test::call_service(&app, req1).await;
+        let _resp1 = test::call_service(&app, req1).await;
         // assert!(resp1.status().is_success());
 
         // 2回目：同じ名前なので失敗するはず
@@ -314,7 +314,7 @@ mod tests {
             .uri("/honey-note/api/honey/new")
             .set_json(&payload)
             .to_request();
-        let resp2 = test::call_service(&app, req2).await;
+        let _resp2 = test::call_service(&app, req2).await;
 
         // assert_eq!(resp2.status(), actix_web::http::StatusCode::BAD_REQUEST);
 

@@ -3,8 +3,13 @@
 //! 責務:
 //! - モジュール宣言と再エクスポートのみを行う（実装本体は各サブファイルに配置）。
 
+pub mod dao;
+pub mod repository;
 pub mod sqlite_config;
 pub mod transaction;
+
+pub use dao::PersistedUser;
+pub use repository::UserRepository;
 
 pub use sqlite_config::{
     apply_v2_migrations, build_connect_options, connect_and_migrate, connect_pool,

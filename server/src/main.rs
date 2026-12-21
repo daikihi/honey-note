@@ -8,12 +8,16 @@ use actix_files::Files;
 // for signing key
 use actix_governor::governor::middleware::NoOpMiddleware;
 use actix_governor::{Governor, GovernorConfig, GovernorConfigBuilder, PeerIpKeyExtractor};
-use actix_session::storage::CookieSessionStore;
-use actix_session::SessionMiddleware;
 use actix_web::cookie::Key;
 use actix_web::{middleware::Logger, web, App, HttpServer};
 use common::libs::config::models::server::{load_config, RateLimit};
 use controllers::auth_controller::PublicScheme;
+use server::v2::middleware::build_v1_session_middleware;
+use server::v2::{configure_v2_routes, V2AppState, V2SecurityConfig};
+use std::sync::Arc;
+use v2_core::clock::SystemJstClock;
+use v2_core::logging::FileOperationLogger;
+use v2_core::persistence::{connect_and_migrate, V2SqliteConfig};
 
 #[derive(Debug, PartialEq, Eq)]
 enum StartupOption {
@@ -135,20 +139,77 @@ async fn main() -> std::io::Result<()> {
         std::process::exit(1);
     }
 
+    // [v2] セクションが設定されている場合のみ、ワーカー起動前に 1 回だけ v2 DB と運用ログを初期化する。
+    let v2_state: Option<V2AppState> = if let Some(ref v2_cfg) = config.v2 {
+        let v2_db_path: &std::path::Path = std::path::Path::new(&v2_cfg.database_path);
+        if let Some(parent) = v2_db_path.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                eprintln!(
+                    "環境 '{env}' の v2 DB 親ディレクトリ '{}' が存在しません。先に作成してください",
+                    parent.display()
+                );
+                std::process::exit(1);
+            }
+        }
+        let v2_db_config: V2SqliteConfig = V2SqliteConfig::new(v2_db_path);
+        let v2_pool: sqlx::SqlitePool = match connect_and_migrate(&v2_db_config).await {
+            Ok(pool) => pool,
+            Err(error) => {
+                eprintln!(
+                    "環境 '{env}' の v2 DB '{}' に接続できません: {error}",
+                    v2_cfg.database_path
+                );
+                std::process::exit(1);
+            }
+        };
+        let v2_logger: Arc<FileOperationLogger> =
+            match FileOperationLogger::open_default(&v2_cfg.operation_log_path) {
+                Ok(logger) => Arc::new(logger),
+                Err(error) => {
+                    eprintln!(
+                        "環境 '{env}' の v2 運用ログ '{}' を開けません: {error}",
+                        v2_cfg.operation_log_path
+                    );
+                    std::process::exit(1);
+                }
+            };
+        let v2_clock: Arc<SystemJstClock> = Arc::new(SystemJstClock);
+        let v2_security: V2SecurityConfig =
+            V2SecurityConfig::new(public_scheme, v2_cfg.allowed_origins.clone());
+        log::info!("HoneyNote v2 API を /honey-note/api/v2 で有効化しました");
+        Some(V2AppState::new(
+            v2_pool,
+            v2_clock,
+            v2_logger,
+            v2_security,
+            secret_key.clone(),
+            is_production,
+        ))
+    } else {
+        None
+    };
+
     HttpServer::new(move || {
         App::new()
             .app_data(web::Data::new(pool.clone()))
             .app_data(web::Data::new(PublicScheme(public_scheme)))
-            .wrap(
-                SessionMiddleware::builder(CookieSessionStore::default(), secret_key.clone())
-                    .cookie_name("honey_note_session".to_string())
-                    .cookie_secure(is_production)
-                    .build(),
-            )
             .wrap(Logger::default())
-            .wrap(Cors::permissive())
             .wrap(Governor::new(&governor_conf))
-            .configure(configure_routes)
+            .configure(|cfg: &mut web::ServiceConfig| {
+                // v2 スコープは専用セッション Cookie（honey_note_v2_session）と厳格 CORS を内包して先登録する。
+                if let Some(ref state) = v2_state {
+                    configure_v2_routes(cfg, state.clone());
+                }
+            })
+            .service(
+                web::scope("")
+                    .wrap(build_v1_session_middleware(
+                        secret_key.clone(),
+                        is_production,
+                    ))
+                    .wrap(Cors::permissive())
+                    .configure(configure_routes),
+            )
     })
     .bind((config.host_name.as_str(), config.port))?
     .run()
