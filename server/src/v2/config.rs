@@ -111,8 +111,28 @@ fn parse_canonical_origin(raw_origin: &str) -> Option<String> {
     }
 
     let host_lower: String = host.to_ascii_lowercase();
-    let port: Option<u16> = origin_authority.port_u16();
-    let is_default_port: bool = matches!((scheme_lower, port), ("http", Some(80)) | ("https", Some(443)));
+    let port: Option<u16> = match origin_authority.port() {
+        Some(port_part) => {
+            let port_str: &str = port_part.as_str();
+            if port_str.is_empty() || !port_str.bytes().all(|b: u8| b.is_ascii_digit()) {
+                return None;
+            }
+            let parsed: u16 = port_str.parse::<u16>().ok()?;
+            if parsed == 0 {
+                return None;
+            }
+            Some(parsed)
+        }
+        None => {
+            // port_str() が None のときは authority 全体が host と一致することを確認する。
+            if !authority_str.eq_ignore_ascii_case(host) {
+                return None;
+            }
+            None
+        }
+    };
+    let is_default_port: bool =
+        matches!((scheme_lower, port), ("http", Some(80)) | ("https", Some(443)));
 
     match port {
         Some(p) if !is_default_port => Some(format!("{scheme_lower}://{host_lower}:{p}")),
@@ -233,5 +253,45 @@ mod tests {
         assert!(http_cfg.is_origin_allowed("http://localhost", &http_headers_with_80));
         assert!(http_cfg.is_origin_allowed("http://localhost:80", &headers_with_host("localhost")));
         assert!(!http_cfg.is_origin_allowed("http://localhost:8080", &headers_with_host("localhost")));
+
+        // IPv6 リテラル＋非標準ポートも保持されること
+        let ipv6_cfg: V2SecurityConfig =
+            V2SecurityConfig::new("http", vec!["http://[::1]:8080".to_string()]);
+        assert!(ipv6_cfg.is_origin_allowed("http://[::1]:8080", &headers_with_host("localhost")));
+        assert!(!ipv6_cfg.is_origin_allowed("http://[::1]", &headers_with_host("localhost")));
+    }
+
+    /// 範囲外・非数値・0番・空ポートの Origin および allowed_origins をポート省略へ誤変換せず拒否すること
+    #[test]
+    fn rejects_invalid_and_out_of_range_ports() {
+        let cfg: V2SecurityConfig = V2SecurityConfig::new(
+            "https",
+            vec![
+                "https://ui.example:65536".to_string(),
+                "https://ui.example:abc".to_string(),
+                "https://ui.example:0".to_string(),
+                "https://ui.example:+443".to_string(),
+                "https://ui.example:".to_string(),
+            ],
+        );
+        let headers: HeaderMap = headers_with_host("api.example");
+
+        // 不正ポート付き allowed_origins が既定ポート https://ui.example として誤登録されないこと
+        assert!(!cfg.is_origin_allowed("https://ui.example", &headers));
+        assert!(!cfg.is_origin_allowed("https://ui.example:443", &headers));
+
+        // 受信 Origin 側の不正ポートも拒否されること
+        for bad in [
+            "https://api.example:65536",
+            "https://api.example:abc",
+            "https://api.example:0",
+            "https://api.example:+443",
+            "https://api.example:",
+        ] {
+            assert!(
+                !cfg.is_origin_allowed(bad, &headers),
+                "expected rejection for invalid port origin {bad:?}"
+            );
+        }
     }
 }

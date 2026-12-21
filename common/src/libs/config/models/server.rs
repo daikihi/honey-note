@@ -75,9 +75,10 @@ fn is_valid_http_origin(origin: &str) -> bool {
     if origin.is_empty() || origin == "null" || origin == "*" || origin.ends_with('/') {
         return false;
     }
-    let rest: &str = if let Some(r) = origin.strip_prefix("http://") {
+    let lower: String = origin.to_ascii_lowercase();
+    let rest: &str = if let Some(r) = lower.strip_prefix("http://") {
         r
-    } else if let Some(r) = origin.strip_prefix("https://") {
+    } else if let Some(r) = lower.strip_prefix("https://") {
         r
     } else {
         return false;
@@ -85,11 +86,46 @@ fn is_valid_http_origin(origin: &str) -> bool {
     if rest.is_empty()
         || rest.contains('@')
         || rest.contains('/')
+        || rest.contains('\\')
         || rest.contains('?')
         || rest.contains('#')
         || rest.chars().any(|c: char| c.is_whitespace())
     {
         return false;
+    }
+
+    // IPv6 リテラル（[::1] または [::1]:8080）と通常ホスト（host または host:port）を分けて検証する。
+    let (host, maybe_port): (&str, Option<&str>) = if let Some(after_open) = rest.strip_prefix('[')
+    {
+        let Some((ipv6_host, after_close)) = after_open.split_once(']') else {
+            return false;
+        };
+        if after_close.is_empty() {
+            (ipv6_host, None)
+        } else if let Some(port_part) = after_close.strip_prefix(':') {
+            (ipv6_host, Some(port_part))
+        } else {
+            return false;
+        }
+    } else if let Some((host_part, port_part)) = rest.split_once(':') {
+        (host_part, Some(port_part))
+    } else {
+        (rest, None)
+    };
+
+    if host.is_empty() {
+        return false;
+    }
+    if let Some(port_str) = maybe_port {
+        if port_str.is_empty() || !port_str.bytes().all(|b: u8| b.is_ascii_digit()) {
+            return false;
+        }
+        let Ok(port) = port_str.parse::<u16>() else {
+            return false;
+        };
+        if port == 0 {
+            return false;
+        }
     }
     true
 }
@@ -287,6 +323,11 @@ mod tests {
             "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"a.jsonl\"\nallowed_origins = [\"http://user@127.0.0.1:3000\"]",
             "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"a.jsonl\"\nallowed_origins = [\"ftp://example.com\"]",
             "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"a.jsonl\"\nallowed_origins = [\"http://example.com/path\"]",
+            "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"a.jsonl\"\nallowed_origins = [\"https://ui.example:65536\"]",
+            "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"a.jsonl\"\nallowed_origins = [\"https://ui.example:abc\"]",
+            "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"a.jsonl\"\nallowed_origins = [\"https://ui.example:0\"]",
+            "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"a.jsonl\"\nallowed_origins = [\"https://ui.example:\"]",
+            "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"a.jsonl\"\nallowed_origins = [\"https://:443\"]",
         ] {
             assert!(
                 config_with_rate_limit(invalid).is_err(),
