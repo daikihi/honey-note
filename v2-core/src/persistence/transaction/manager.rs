@@ -165,6 +165,23 @@ impl TransactionManager {
         self
     }
 
+    /// 内部で使用している SQLite 接続プールへの参照を返す。
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
+    /// 内部で使用している共通 JST クロックへの参照を返す。
+    pub fn clock(&self) -> &Arc<dyn Clock> {
+        &self.clock
+    }
+
+    /// 業務操作のライフサイクルイベント（`operation.started` / `completed` / `failed` / `replayed` 等）を
+    /// `OperationLogger` へ記録する（運用ログ障害は DB 処理を阻害せず独立診断チャネルへ通知する）。
+    pub fn record_operational_event(&self, context: &LogContext, body: LogEvent) {
+        let envelope: EventEnvelope = EventEnvelope::new(self.clock.now(), context.clone(), body);
+        self.log_operational(&envelope);
+    }
+
     /// 検証・正規化済み Command（`operation.accepted`）を `RecoveryJournal` へ耐久同期し、
     /// `OperationLogger` へも記録する（設計仕様 §7.7 Step 2）。
     ///

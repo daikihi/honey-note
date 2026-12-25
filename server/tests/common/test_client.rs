@@ -76,6 +76,21 @@ impl V2TestClient {
         req
     }
 
+    /// `Host`・`Origin`・`Content-Type: application/json`・Cookie を付与した `PATCH` リクエストを構築する。
+    pub fn patch_json<T: Serialize>(&self, uri: &str, body: &T) -> TestRequest {
+        let bytes: Vec<u8> = serde_json::to_vec(body).expect("serialize test json");
+        let mut req: TestRequest = TestRequest::patch()
+            .uri(uri)
+            .insert_header((HOST, self.host.clone()))
+            .insert_header((ORIGIN, self.origin.clone()))
+            .insert_header((CONTENT_TYPE, "application/json"))
+            .set_payload(bytes);
+        if let Some(ref cookie) = self.cookie {
+            req = req.cookie(cookie.clone());
+        }
+        req
+    }
+
     /// `Host`・`Origin`・Cookie を付与したボディなし `POST` リクエストを構築する。
     pub fn post_empty(&self, uri: &str) -> TestRequest {
         let mut req: TestRequest = TestRequest::post()

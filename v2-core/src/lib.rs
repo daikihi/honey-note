@@ -12,3 +12,4 @@ pub mod domain;
 pub mod error;
 pub mod logging;
 pub mod persistence;
+pub mod use_case;
