@@ -1,8 +1,10 @@
-//! 実 v2 SQLite・`FixedJstClock`・`OperationLogger` を備えたテスト環境ハーネス（`V2TestEnv`）。
+//! 実 v2 SQLite・`FixedJstClock`・`OperationLogger`・`FileJournalSink` を備えたテスト環境ハーネス（`V2TestEnv`）。
 //!
 //! 設計ルール:
 //! - `CREATE TABLE` を手書きせず、必ず `v2_core::persistence::connect_and_migrate` で
 //!   `resources/db_v2/migrations/` を一時ファイル SQLite へ適用する。
+//! - テストフィクスチャの DB 書き込みもすべて `TransactionManager::execute_write` 経由で行い、
+//!   監査トリガーバッファ（`tx_change_buffer`）との整合性を保つ。
 
 #![allow(dead_code)]
 
@@ -14,19 +16,26 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tempfile::TempDir;
 use v2_core::clock::{FixedJstClock, JstDateTime};
-use v2_core::logging::{FileOperationLogger, InMemoryOperationLogger, OperationLogger};
-use v2_core::persistence::{connect_and_migrate, V2SqliteConfig};
+use v2_core::error::CoreError;
+use v2_core::logging::journal::FileJournalSink;
+use v2_core::logging::{
+    FileOperationLogger, InMemoryOperationLogger, LogContext, OperationLogger,
+};
+use v2_core::persistence::{
+    connect_and_migrate, V2SqliteConfig, WriteAction, WriteTransaction,
+};
 
 /// テストで共通使用する固定 JST 時刻文字列。
 pub const DEFAULT_TEST_TIMESTAMP: &str = "2026-12-18T00:00:00.000+09:00";
 
-/// 独立した実 v2 SQLite とログ・クロックを保持するテスト環境。
+/// 独立した実 v2 SQLite とログ・ジャーナル・クロックを保持するテスト環境。
 pub struct V2TestEnv {
     _temp_dir: TempDir,
     pub pool: SqlitePool,
     pub clock: Arc<FixedJstClock>,
     pub memory_logger: Option<Arc<InMemoryOperationLogger>>,
     pub log_file_path: Option<PathBuf>,
+    pub journal_dir: PathBuf,
     pub state: V2AppState,
     pub session_key: Key,
 }
@@ -50,12 +59,16 @@ impl V2TestEnv {
         ));
         let logger: Arc<InMemoryOperationLogger> = Arc::new(InMemoryOperationLogger::new());
         let logger_dyn: Arc<dyn OperationLogger> = logger.clone();
+        let journal_dir: PathBuf = temp_dir.path().join("journal");
+        let journal: Arc<FileJournalSink> =
+            Arc::new(FileJournalSink::open_default(&journal_dir).expect("open file journal sink"));
         let security: V2SecurityConfig = V2SecurityConfig::new(public_scheme, allowed_origins);
         let session_key: Key = Key::from(&[7_u8; 64]);
         let state: V2AppState = V2AppState::new(
             pool.clone(),
             clock.clone(),
             logger_dyn,
+            journal,
             security,
             session_key.clone(),
             cookie_secure,
@@ -67,6 +80,7 @@ impl V2TestEnv {
             clock,
             memory_logger: Some(logger),
             log_file_path: None,
+            journal_dir,
             state,
             session_key,
         }
@@ -84,12 +98,16 @@ impl V2TestEnv {
             FileOperationLogger::open_default(&log_file_path).expect("open file operation logger"),
         );
         let logger_dyn: Arc<dyn OperationLogger> = logger;
+        let journal_dir: PathBuf = temp_dir.path().join("journal");
+        let journal: Arc<FileJournalSink> =
+            Arc::new(FileJournalSink::open_default(&journal_dir).expect("open file journal sink"));
         let security: V2SecurityConfig = V2SecurityConfig::new(public_scheme, allowed_origins);
         let session_key: Key = Key::from(&[9_u8; 64]);
         let state: V2AppState = V2AppState::new(
             pool.clone(),
             clock.clone(),
             logger_dyn,
+            journal,
             security,
             session_key.clone(),
             false,
@@ -101,12 +119,13 @@ impl V2TestEnv {
             clock,
             memory_logger: None,
             log_file_path: Some(log_file_path),
+            journal_dir,
             state,
             session_key,
         }
     }
 
-    /// `users` テーブルへテストユーザーを挿入する（メール・パスワードは本番同一関数でハッシュ化）。
+    /// `users` テーブルへテストユーザーを `TransactionManager` 経由で挿入する。
     pub async fn insert_user(
         &self,
         id: i64,
@@ -119,22 +138,97 @@ impl V2TestEnv {
         let email_hash: String = hash_email(email);
         let password_hash: String = hash_password(password).expect("hash password");
         let normalized_username: String = username.trim().to_lowercase();
+        let display_name_owned: Option<String> = display_name.map(ToOwned::to_owned);
+        let terminated_at_owned: Option<String> = terminated_at.map(ToOwned::to_owned);
 
-        sqlx::query(
-            "INSERT INTO users (id, username, email_hash, password_hash, display_name, created_at, updated_at, terminated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(id)
-        .bind(normalized_username)
-        .bind(email_hash)
-        .bind(password_hash)
-        .bind(display_name)
-        .bind(DEFAULT_TEST_TIMESTAMP)
-        .bind(DEFAULT_TEST_TIMESTAMP)
-        .bind(terminated_at)
-        .execute(&self.pool)
-        .await
-        .expect("insert test user");
+        self.state
+            .transaction_manager()
+            .execute_write(
+                "TestSeedUser",
+                LogContext::empty(),
+                move |wtx: &mut WriteTransaction<'_>| {
+                    Box::pin(async move {
+                        sqlx::query(
+                            "INSERT INTO users (id, username, email_hash, password_hash, display_name, created_at, updated_at, terminated_at) \
+                             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        )
+                        .bind(id)
+                        .bind(&normalized_username)
+                        .bind(&email_hash)
+                        .bind(&password_hash)
+                        .bind(display_name_owned.as_deref())
+                        .bind(DEFAULT_TEST_TIMESTAMP)
+                        .bind(DEFAULT_TEST_TIMESTAMP)
+                        .bind(terminated_at_owned.as_deref())
+                        .execute(wtx.conn())
+                        .await
+                        .map_err(CoreError::from_sqlx)?;
+                        Ok(WriteAction::Commit(()))
+                    })
+                },
+            )
+            .await
+            .expect("insert test user");
+    }
+
+    /// `beekeepers` テーブルへテスト養蜂家を `TransactionManager` 経由で挿入する。
+    pub async fn insert_beekeeper(&self, id: i64, owner_user_id: i64, name_jp: &str) {
+        let name_owned: String = name_jp.to_string();
+        self.state
+            .transaction_manager()
+            .execute_write(
+                "TestSeedBeekeeper",
+                LogContext::empty(),
+                move |wtx: &mut WriteTransaction<'_>| {
+                    Box::pin(async move {
+                        sqlx::query(
+                            "INSERT INTO beekeepers (id, owner_user_id, name_jp, created_at, updated_at) \
+                             VALUES (?, ?, ?, ?, ?)",
+                        )
+                        .bind(id)
+                        .bind(owner_user_id)
+                        .bind(&name_owned)
+                        .bind(DEFAULT_TEST_TIMESTAMP)
+                        .bind(DEFAULT_TEST_TIMESTAMP)
+                        .execute(wtx.conn())
+                        .await
+                        .map_err(CoreError::from_sqlx)?;
+                        Ok(WriteAction::Commit(()))
+                    })
+                },
+            )
+            .await
+            .expect("insert test beekeeper");
+    }
+
+    /// `flowers` テーブルへテスト蜜源花を `TransactionManager` 経由で挿入する。
+    pub async fn insert_flower(&self, id: i64, owner_user_id: i64, name_jp: &str) {
+        let name_owned: String = name_jp.to_string();
+        self.state
+            .transaction_manager()
+            .execute_write(
+                "TestSeedFlower",
+                LogContext::empty(),
+                move |wtx: &mut WriteTransaction<'_>| {
+                    Box::pin(async move {
+                        sqlx::query(
+                            "INSERT INTO flowers (id, owner_user_id, name_jp, created_at, updated_at) \
+                             VALUES (?, ?, ?, ?, ?)",
+                        )
+                        .bind(id)
+                        .bind(owner_user_id)
+                        .bind(&name_owned)
+                        .bind(DEFAULT_TEST_TIMESTAMP)
+                        .bind(DEFAULT_TEST_TIMESTAMP)
+                        .execute(wtx.conn())
+                        .await
+                        .map_err(CoreError::from_sqlx)?;
+                        Ok(WriteAction::Commit(()))
+                    })
+                },
+            )
+            .await
+            .expect("insert test flower");
     }
 }
 

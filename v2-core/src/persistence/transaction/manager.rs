@@ -165,6 +165,23 @@ impl TransactionManager {
         self
     }
 
+    /// 内部で使用している SQLite 接続プールへの参照を返す。
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
+    /// 内部で使用している共通 JST クロックへの参照を返す。
+    pub fn clock(&self) -> &Arc<dyn Clock> {
+        &self.clock
+    }
+
+    /// 業務操作のライフサイクルイベント（`operation.started` / `completed` / `failed` / `replayed` 等）を
+    /// `OperationLogger` へ記録する（運用ログ障害は DB 処理を阻害せず独立診断チャネルへ通知する）。
+    pub fn record_operational_event(&self, context: &LogContext, body: LogEvent) {
+        let envelope: EventEnvelope = EventEnvelope::new(self.clock.now(), context.clone(), body);
+        self.log_operational(&envelope);
+    }
+
     /// 検証・正規化済み Command（`operation.accepted`）を `RecoveryJournal` へ耐久同期し、
     /// `OperationLogger` へも記録する（設計仕様 §7.7 Step 2）。
     ///
@@ -246,7 +263,6 @@ impl TransactionManager {
         let operation_id: OperationId = base_context
             .operation_id
             .unwrap_or_else(OperationId::new_v4);
-        let started_at: JstDateTime = self.clock.now();
         // 新規試行では以前の commit_seq を必ずクリアし、BEGIN 失敗ログ等への混入を防ぐ（#12）。
         let tx_context: LogContext = base_context
             .without_commit_seq()
@@ -283,6 +299,9 @@ impl TransactionManager {
                         ));
                     }
                 };
+
+            // 書き込みロック（BEGIN IMMEDIATE）取得後に開始時刻を採取し、並行実行時の時刻逆転を防ぐ。
+            let started_at: JstDateTime = self.clock.now();
 
             // 2. 開始前不変条件検証: replay_mode == 0 かつ tx_change_buffer が空であること。
             if let Err(preflight_err) =

@@ -16,6 +16,7 @@ use server::v2::middleware::build_v1_session_middleware;
 use server::v2::{configure_v2_routes, V2AppState, V2SecurityConfig};
 use std::sync::Arc;
 use v2_core::clock::SystemJstClock;
+use v2_core::logging::journal::FileJournalSink;
 use v2_core::logging::FileOperationLogger;
 use v2_core::persistence::{connect_and_migrate, V2SqliteConfig};
 
@@ -173,6 +174,17 @@ async fn main() -> std::io::Result<()> {
                     std::process::exit(1);
                 }
             };
+        let v2_journal: Arc<FileJournalSink> =
+            match FileJournalSink::open_default(&v2_cfg.journal_dir) {
+                Ok(sink) => Arc::new(sink),
+                Err(error) => {
+                    eprintln!(
+                        "環境 '{env}' の v2 リカバリジャーナル '{}' を開けません: {error}",
+                        v2_cfg.journal_dir
+                    );
+                    std::process::exit(1);
+                }
+            };
         let v2_clock: Arc<SystemJstClock> = Arc::new(SystemJstClock);
         let v2_security: V2SecurityConfig =
             V2SecurityConfig::new(public_scheme, v2_cfg.allowed_origins.clone());
@@ -181,6 +193,7 @@ async fn main() -> std::io::Result<()> {
             v2_pool,
             v2_clock,
             v2_logger,
+            v2_journal,
             v2_security,
             secret_key.clone(),
             is_production,

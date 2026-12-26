@@ -10,9 +10,11 @@
 //! 5. ハンドラ抽出子: `AuthenticatedV2User` / `StrictJson<T>`
 
 use crate::v2::config::V2SecurityConfig;
-use crate::v2::controllers::auth;
+use crate::v2::controllers::{auth, bottles, products};
+use crate::v2::error::V2ApiError;
 use crate::v2::middleware::{
-    build_v2_cors, build_v2_session_middleware, CsrfOriginMiddleware, RequestLoggingMiddleware,
+    build_v2_cors, build_v2_session_middleware, CsrfOriginMiddleware, HttpRequestContext,
+    RequestLoggingMiddleware,
 };
 use crate::v2::state::V2AppState;
 use actix_web::cookie::Key;
@@ -40,6 +42,15 @@ pub fn configure_v2_routes_with_extra<F>(
     let cookie_secure: bool = state.cookie_secure();
     let scope = web::scope(V2_API_PREFIX)
         .app_data(web::Data::new(state))
+        .app_data(web::PathConfig::default().error_handler(|_err, req| {
+            // 非整数・i64 範囲外などのパスパラメータ抽出失敗も 400 Bad Request へ統一し、生パス値は露出しない。
+            V2ApiError::bad_request(
+                "PATH_PARAMETER_INVALID",
+                "Path parameter is invalid",
+                HttpRequestContext::id_from_request(req),
+            )
+            .into()
+        }))
         .wrap(CsrfOriginMiddleware)
         .wrap(build_v2_session_middleware(session_key, cookie_secure))
         .wrap(build_v2_cors(security))
@@ -47,6 +58,17 @@ pub fn configure_v2_routes_with_extra<F>(
         .service(auth::login)
         .service(auth::logout)
         .service(auth::me)
+        .service(products::create_product)
+        .service(products::list_products)
+        .service(products::get_product)
+        .service(products::create_variant)
+        .service(products::list_variants)
+        .service(bottles::create_bottles)
+        .service(bottles::list_bottles)
+        .service(bottles::get_bottle)
+        .service(bottles::update_management_number)
+        .service(bottles::archive_bottle)
+        .service(bottles::restore_bottle)
         .configure(extra);
 
     cfg.service(scope);
