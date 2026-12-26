@@ -406,3 +406,179 @@ async fn rejects_corrupted_idempotency_response_json_and_fingerprint_without_rep
     .expect_err("uppercase fingerprint must fail");
     assert_eq!(err_fp.error_code(), ErrorCode::DataIntegrityError);
 }
+
+/// 有効な JSON であっても保存済みボトル本数が要求本数と一致しない idempotency_keys を DataIntegrityError で拒否し再作成しないこと
+#[tokio::test]
+async fn rejects_idempotency_response_with_mismatched_bottle_count_without_recreating() {
+    let db: TestDb = TestDb::new().await;
+    let clock: Arc<FixedJstClock> = default_test_clock();
+    let logger: Arc<InMemoryOperationLogger> = Arc::new(InMemoryOperationLogger::new());
+    let journal: Arc<FaultJournalSink> = Arc::new(FaultJournalSink::new());
+    let tx_manager: Arc<TransactionManager> = Arc::new(TransactionManager::new(
+        db.pool.clone(),
+        clock,
+        logger,
+        journal,
+    ));
+
+    seed_user(&tx_manager, 1, "alice").await;
+    let alice: UserId = UserId::new(1).expect("alice");
+    let product: CreateProductOutput = execute_create_product(
+        Arc::clone(&tx_manager),
+        alice,
+        LogContext::empty(),
+        CreateProductCommand::new(
+            HoneyProductName::from_input("本数不整合テスト蜜").expect("name"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+            None,
+        ),
+    )
+    .await
+    .expect("product");
+    let variant: CreateVariantOutput = execute_create_variant(
+        Arc::clone(&tx_manager),
+        alice,
+        LogContext::empty(),
+        CreateVariantCommand::new(product.product.id(), None, None, None, None),
+    )
+    .await
+    .expect("variant");
+
+    // 要求本数 2 に対し、有効 JSON だが空配列 {"bottles":[]} が保存された破損レコードを投入。
+    let req_id: RequestId = RequestId::new_v4();
+    let cmd: CreateHoneyBottlesCommand = CreateHoneyBottlesCommand::new(
+        req_id,
+        variant.variant.id(),
+        NonZeroU32::new(2).expect("qty 2"),
+        PurchaseInfo::default(),
+    );
+    let fp_hex: String = cmd
+        .canonical_fingerprint_v1()
+        .expect("fp")
+        .as_str()
+        .to_string();
+    let req_str: String = req_id.to_hyphenated_lower();
+    tx_manager
+        .execute_write(
+            "TestSeedMismatchedCountIdem",
+            LogContext::empty(),
+            move |wtx: &mut WriteTransaction<'_>| {
+                Box::pin(async move {
+                    let seq = wtx.ensure_commit_seq().await?;
+                    sqlx::query(
+                        "INSERT INTO idempotency_keys \
+                         (owner_user_id, request_id, operation_name, fingerprint_version, \
+                          command_fingerprint, response_json, commit_seq, created_at) \
+                         VALUES (1, ?, 'CreateHoneyBottles', 1, ?, '{\"bottles\":[]}', ?, '2026-12-22T00:00:00.000+09:00')",
+                    )
+                    .bind(&req_str)
+                    .bind(&fp_hex)
+                    .bind(seq.to_db_i64()?)
+                    .execute(wtx.conn())
+                    .await
+                    .map_err(CoreError::from_sqlx)?;
+                    Ok(WriteAction::Commit(()))
+                })
+            },
+        )
+        .await
+        .expect("seed mismatched count idem");
+
+    let err: CoreError =
+        execute_create_honey_bottles(Arc::clone(&tx_manager), alice, LogContext::empty(), cmd)
+            .await
+            .expect_err("mismatched bottle count in stored response must fail");
+    assert_eq!(err.error_code(), ErrorCode::DataIntegrityError);
+
+    let bottle_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM honey_bottles")
+        .fetch_one(&db.pool)
+        .await
+        .expect("count bottles");
+    assert_eq!(bottle_count, 0);
+}
+
+/// list_owned_variants_for_product が破損 Variant 行で DataIntegrityError を返し operation.failed を記録すること
+#[tokio::test]
+async fn list_owned_variants_records_operation_failed_on_corrupted_variant_row() {
+    use v2_core::logging::{EventEnvelope, LogEvent};
+    use v2_core::use_case::list_owned_variants_for_product;
+
+    let db: TestDb = TestDb::new().await;
+    let clock: Arc<FixedJstClock> = default_test_clock();
+    let logger: Arc<InMemoryOperationLogger> = Arc::new(InMemoryOperationLogger::new());
+    let journal: Arc<FaultJournalSink> = Arc::new(FaultJournalSink::new());
+    let tx_manager: Arc<TransactionManager> = Arc::new(TransactionManager::new(
+        db.pool.clone(),
+        clock,
+        logger.clone(),
+        journal,
+    ));
+
+    seed_user(&tx_manager, 1, "alice").await;
+    let alice: UserId = UserId::new(1).expect("alice");
+    let product: CreateProductOutput = execute_create_product(
+        Arc::clone(&tx_manager),
+        alice,
+        LogContext::empty(),
+        CreateProductCommand::new(
+            HoneyProductName::from_input("正常商品").expect("name"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+            None,
+        ),
+    )
+    .await
+    .expect("product");
+    let pid: i64 = product.product.id().as_i64();
+
+    // 非 +09:00 の不正日時を持つ破損 Variant 行を投入。
+    tx_manager
+        .execute_write(
+            "TestSeedCorruptedVariantTimestamp",
+            LogContext::empty(),
+            move |wtx: &mut WriteTransaction<'_>| {
+                Box::pin(async move {
+                    sqlx::query(
+                        "INSERT INTO honey_product_variants (owner_user_id, product_id, created_at, updated_at) \
+                         VALUES (1, ?, '2026-12-22T00:00:00.000Z', '2026-12-22T00:00:00.000+09:00')",
+                    )
+                    .bind(pid)
+                    .execute(wtx.conn())
+                    .await
+                    .map_err(CoreError::from_sqlx)?;
+                    Ok(WriteAction::Commit(()))
+                })
+            },
+        )
+        .await
+        .expect("seed corrupted variant");
+
+    let err: CoreError = list_owned_variants_for_product(
+        &tx_manager,
+        alice,
+        LogContext::empty(),
+        product.product.id(),
+    )
+    .await
+    .expect_err("corrupted variant must fail");
+    assert_eq!(err.error_code(), ErrorCode::DataIntegrityError);
+
+    let events: Vec<EventEnvelope> = logger.snapshot();
+    assert!(events.iter().any(|ev| matches!(
+        &ev.body,
+        LogEvent::OperationFailed(p)
+            if p.operation_name == "ListVariants"
+                && p.error_code == ErrorCode::DataIntegrityError
+    )));
+}

@@ -86,7 +86,14 @@ pub async fn list_owned_variants_for_product(
     }
 
     let variant_repo: VariantRepository = VariantRepository::new(tx_manager.pool().clone());
-    variant_repo
+    match variant_repo
         .list_by_product_without_transaction(product_id)
         .await
+    {
+        Ok(variants) => Ok(variants),
+        Err(err) => {
+            record_operation_failed(tx_manager, &op_context, "ListVariants", &err, false);
+            Err(err)
+        }
+    }
 }

@@ -263,7 +263,6 @@ impl TransactionManager {
         let operation_id: OperationId = base_context
             .operation_id
             .unwrap_or_else(OperationId::new_v4);
-        let started_at: JstDateTime = self.clock.now();
         // 新規試行では以前の commit_seq を必ずクリアし、BEGIN 失敗ログ等への混入を防ぐ（#12）。
         let tx_context: LogContext = base_context
             .without_commit_seq()
@@ -300,6 +299,9 @@ impl TransactionManager {
                         ));
                     }
                 };
+
+            // 書き込みロック（BEGIN IMMEDIATE）取得後に開始時刻を採取し、並行実行時の時刻逆転を防ぐ。
+            let started_at: JstDateTime = self.clock.now();
 
             // 2. 開始前不変条件検証: replay_mode == 0 かつ tx_change_buffer が空であること。
             if let Err(preflight_err) =

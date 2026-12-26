@@ -17,7 +17,9 @@ use v2_core::domain::values::{
 
 /// パスパラメータ `product_id` を検証して `ProductId` へ変換する。
 pub fn parse_product_id(raw: i64, http_request_id: &str) -> Result<ProductId, V2ApiError> {
-    ProductId::new(raw).map_err(|err| V2ApiError::from_adapter_validation(err, http_request_id))
+    ProductId::new(raw).map_err(|err| {
+        V2ApiError::from_adapter_validation(err, http_request_id).with_field("product_id")
+    })
 }
 
 /// `V2CreateProductRequest` を検証済み `CreateProductCommand` へ変換する。
@@ -182,10 +184,9 @@ mod tests {
     /// Product / Variant RequestAdapter が正常入力を正規化変換し、不正 ID・空白名・範囲外数値を 400 Bad Request で拒否すること
     #[test]
     fn adapts_valid_product_and_variant_and_rejects_invalid_fields() {
-        assert_eq!(
-            parse_product_id(0, "req-1").expect_err("zero id").status_code(),
-            StatusCode::BAD_REQUEST
-        );
+        let err_pid = parse_product_id(0, "req-1").expect_err("zero id");
+        assert_eq!(err_pid.status_code(), StatusCode::BAD_REQUEST);
+        assert_eq!(err_pid.to_rejection_record().field.as_deref(), Some("product_id"));
         let pid: ProductId = parse_product_id(10, "req-1").expect("valid product id");
 
         let valid_prod = adapt_create_product_request(

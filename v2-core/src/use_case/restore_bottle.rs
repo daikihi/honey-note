@@ -65,7 +65,8 @@ pub async fn execute_restore_bottle(
                         ));
                     }
 
-                    let now: JstDateTime = wtx.started_at();
+                    // 書き込みロック取得後に共通 Clock から更新時刻を採取し、並行実行時の時刻逆転を防ぐ。
+                    let now: JstDateTime = tx_manager_for_cb.clock().now();
                     let transition: StateTransitionOutcome = bottle.restore(now)?;
                     if transition == StateTransitionOutcome::Unchanged {
                         return Ok(WriteAction::NoChange((bottle, false)));

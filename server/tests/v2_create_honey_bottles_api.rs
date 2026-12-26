@@ -773,6 +773,33 @@ async fn archive_restore_idempotent_no_change_and_management_number_uniqueness_v
         Some("M-01")
     );
 
+    // キー省略 {} は意図しない管理番号解除を防ぐため 400 Bad Request となり、既存の "M-01" が消えないこと
+    let omitted_res = test::call_service(
+        &app,
+        alice
+            .patch_json(
+                &format!("{V2_API_PREFIX}/bottles/{b1}/management-number"),
+                &json!({}),
+            )
+            .to_request(),
+    )
+    .await;
+    assert_eq!(omitted_res.status(), StatusCode::BAD_REQUEST);
+    let after_omitted: V2BottleDetailResponse = test::read_body_json(
+        test::call_service(
+            &app,
+            alice
+                .get(&format!("{V2_API_PREFIX}/bottles/{b1}"))
+                .to_request(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        after_omitted.user_management_number.as_deref(),
+        Some("M-01")
+    );
+
     // 同一値再設定 -> 無変更冪等
     env.clock.advance_seconds(10);
     let same_b1: V2BottleStateTransitionResponse = test::read_body_json(
@@ -1193,53 +1220,120 @@ async fn product_and_variant_validation_bounds_path_ids_and_no_input_echo_via_ht
     .await;
     let alice: V2TestClient = login_client!(app, "alice", "pw");
 
-    // 1. 非正パスパラメータ -> 400 Bad Request
-    for uri in [
-        format!("{V2_API_PREFIX}/products/0"),
-        format!("{V2_API_PREFIX}/products/-1"),
-        format!("{V2_API_PREFIX}/products/0/variants"),
-        format!("{V2_API_PREFIX}/bottles/0"),
-        format!("{V2_API_PREFIX}/bottles/-5"),
+    // 1. 非正パスパラメータ -> 400 Bad Request（field 名が HTTP パス名と一致すること）
+    for (uri, expected_field) in [
+        (format!("{V2_API_PREFIX}/products/0"), "product_id"),
+        (format!("{V2_API_PREFIX}/products/-1"), "product_id"),
+        (format!("{V2_API_PREFIX}/products/0/variants"), "product_id"),
+        (format!("{V2_API_PREFIX}/bottles/0"), "bottle_id"),
+        (format!("{V2_API_PREFIX}/bottles/-5"), "bottle_id"),
     ] {
         let res = test::call_service(&app, alice.get(&uri).to_request()).await;
-        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "expected 400 for {uri}");
+        assert_eq!(
+            res.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for {uri}"
+        );
+        let err: V2ErrorResponse = test::read_body_json(res).await;
+        assert_eq!(err.error_code, "DTO_VALIDATION_ERROR");
+        assert_eq!(err.field.as_deref(), Some(expected_field));
     }
-    assert_eq!(
-        test::call_service(
-            &app,
+    for (req, expected_field) in [
+        (
             alice
                 .post_empty(&format!("{V2_API_PREFIX}/bottles/0/archive"))
                 .to_request(),
-        )
-        .await
-        .status(),
-        StatusCode::BAD_REQUEST
-    );
-    assert_eq!(
-        test::call_service(
-            &app,
+            "bottle_id",
+        ),
+        (
             alice
                 .post_empty(&format!("{V2_API_PREFIX}/bottles/-1/restore"))
                 .to_request(),
-        )
-        .await
-        .status(),
-        StatusCode::BAD_REQUEST
-    );
-    assert_eq!(
-        test::call_service(
-            &app,
+            "bottle_id",
+        ),
+        (
             alice
                 .patch_json(
                     &format!("{V2_API_PREFIX}/bottles/0/management-number"),
                     &json!({ "user_management_number": "M-1" }),
                 )
                 .to_request(),
-        )
-        .await
-        .status(),
-        StatusCode::BAD_REQUEST
-    );
+            "bottle_id",
+        ),
+    ] {
+        let res = test::call_service(&app, req).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let err: V2ErrorResponse = test::read_body_json(res).await;
+        assert_eq!(err.field.as_deref(), Some(expected_field));
+    }
+
+    // 1-b. 非整数および i64 範囲外のパスパラメータも 400 Bad Request（PATH_PARAMETER_INVALID）へ統一され生パスを露出しないこと
+    let overflow_id: &str = "99999999999999999999999";
+    for (req, raw_token) in [
+        (
+            alice
+                .get(&format!("{V2_API_PREFIX}/bottles/not_a_number"))
+                .to_request(),
+            "not_a_number",
+        ),
+        (
+            alice
+                .get(&format!("{V2_API_PREFIX}/bottles/{overflow_id}"))
+                .to_request(),
+            overflow_id,
+        ),
+        (
+            alice
+                .post_empty(&format!("{V2_API_PREFIX}/bottles/not_a_number/archive"))
+                .to_request(),
+            "not_a_number",
+        ),
+        (
+            alice
+                .post_empty(&format!("{V2_API_PREFIX}/bottles/not_a_number/restore"))
+                .to_request(),
+            "not_a_number",
+        ),
+        (
+            alice
+                .patch_json(
+                    &format!("{V2_API_PREFIX}/bottles/not_a_number/management-number"),
+                    &json!({ "user_management_number": "M-1" }),
+                )
+                .to_request(),
+            "not_a_number",
+        ),
+        (
+            alice
+                .get(&format!("{V2_API_PREFIX}/products/not_a_number"))
+                .to_request(),
+            "not_a_number",
+        ),
+        (
+            alice
+                .get(&format!("{V2_API_PREFIX}/products/{overflow_id}/variants"))
+                .to_request(),
+            overflow_id,
+        ),
+        (
+            alice
+                .post_json(
+                    &format!("{V2_API_PREFIX}/products/not_a_number/variants"),
+                    &json!({}),
+                )
+                .to_request(),
+            "not_a_number",
+        ),
+    ] {
+        let res = test::call_service(&app, req).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let raw_body: String =
+            String::from_utf8(test::read_body(res).await.to_vec()).expect("utf8");
+        assert!(!raw_body.contains(raw_token));
+        let err: V2ErrorResponse = serde_json::from_str(&raw_body).expect("parse error response");
+        assert_eq!(err.error_code, "DTO_VALIDATION_ERROR");
+        assert_eq!(err.validation_code, "PATH_PARAMETER_INVALID");
+    }
 
     // 2. Product の 1025 文字超過・改行・NUL・非正 beekeeper_id / flower_ids -> 400 かつ生入力非エコー
     let secret_long: String = format!("SECRET_MARKER_{}", "あ".repeat(1020));

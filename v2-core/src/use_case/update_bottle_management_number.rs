@@ -84,7 +84,8 @@ pub async fn execute_update_bottle_management_number(
                         return Ok(WriteAction::NoChange((bottle, false)));
                     }
 
-                    let now: JstDateTime = wtx.started_at();
+                    // 書き込みロック取得後に共通 Clock から更新時刻を採取し、並行実行時の時刻逆転を防ぐ。
+                    let now: JstDateTime = tx_manager_for_cb.clock().now();
                     bottle.update_user_management_number(
                         cmd_for_cb.user_management_number().cloned(),
                         now,

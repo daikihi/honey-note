@@ -23,7 +23,9 @@ pub const MAX_CREATE_BOTTLES_QUANTITY_PER_REQUEST: u32 = 10;
 
 /// パスパラメータ `bottle_id` を検証して `HoneyBottleId` へ変換する。
 pub fn parse_bottle_id(raw: i64, http_request_id: &str) -> Result<HoneyBottleId, V2ApiError> {
-    HoneyBottleId::new(raw).map_err(|err| V2ApiError::from_adapter_validation(err, http_request_id))
+    HoneyBottleId::new(raw).map_err(|err| {
+        V2ApiError::from_adapter_validation(err, http_request_id).with_field("bottle_id")
+    })
 }
 
 /// `V2CreateHoneyBottlesRequest` を API 上限検証＋正規化済み `CreateHoneyBottlesCommand` へ変換する。
@@ -289,6 +291,11 @@ mod tests {
             err_date.to_rejection_record().field.as_deref(),
             Some("purchase.purchased_on")
         );
+
+        // 非正 bottle_id のエラーフィールド名が HTTP パス名 "bottle_id" へ変換されること
+        let err_bid = parse_bottle_id(0, "req-b0").expect_err("zero bottle_id rejected");
+        assert_eq!(err_bid.status_code(), StatusCode::BAD_REQUEST);
+        assert_eq!(err_bid.to_rejection_record().field.as_deref(), Some("bottle_id"));
 
         // 管理番号の空白のみ・改行混入 -> 400 Bad Request
         let bid: HoneyBottleId = parse_bottle_id(1, "req-b").expect("bottle id");

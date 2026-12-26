@@ -139,6 +139,23 @@ pub async fn execute_create_honey_bottles(
                                 )
                             })?;
 
+                        let expected_count: usize = cmd_for_cb.quantity().get() as usize;
+                        if stored.bottles.len() != expected_count {
+                            return Err(DataIntegrityError::new(
+                                format!(
+                                    "idempotency_keys(owner_user_id={}, request_id={})",
+                                    actor_user_id.as_i64(),
+                                    cmd_for_cb.request_id()
+                                ),
+                                "response_json",
+                                format!(
+                                    "stored idempotency response bottle count {} does not match requested quantity {expected_count}",
+                                    stored.bottles.len()
+                                ),
+                            )
+                            .into());
+                        }
+
                         return Ok(WriteAction::NoChange(CreateBottlesTxOutcome::Replayed {
                             original_commit_seq: existing.commit_seq,
                             bottles: stored.bottles,
