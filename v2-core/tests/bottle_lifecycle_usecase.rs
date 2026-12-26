@@ -321,18 +321,126 @@ async fn enforces_user_management_number_uniqueness_case_sensitivity_and_multipl
 #[tokio::test]
 async fn succeeds_when_lock_wait_reverses_initial_timestamp_order_for_archive_restore_and_management_number(
 ) {
+    use std::sync::Mutex;
     use tokio::sync::oneshot;
-    use tokio::time::{sleep, Duration};
-    use v2_core::clock::Clock;
+    use tokio::time::{timeout, Duration};
+    use v2_core::clock::{Clock, JstDateTime};
+    use v2_core::error::JournalError;
+    use v2_core::logging::{EventEnvelope, LogEvent, OperationLogger};
+
+    /// `OperationStarted` 記録を検知して発生時刻を通知するテスト専用ロガー。
+    struct NotifyingOperationLogger {
+        inner: InMemoryOperationLogger,
+        waiter: Mutex<Option<(String, oneshot::Sender<JstDateTime>)>>,
+    }
+
+    impl NotifyingOperationLogger {
+        fn new() -> Self {
+            Self {
+                inner: InMemoryOperationLogger::new(),
+                waiter: Mutex::new(None),
+            }
+        }
+
+        fn arm(&self, expected_operation: &str) -> oneshot::Receiver<JstDateTime> {
+            let (tx, rx): (oneshot::Sender<JstDateTime>, oneshot::Receiver<JstDateTime>) =
+                oneshot::channel();
+            let mut guard = self
+                .waiter
+                .lock()
+                .expect("notifying logger waiter lock poisoned");
+            *guard = Some((expected_operation.to_string(), tx));
+            rx
+        }
+    }
+
+    impl OperationLogger for NotifyingOperationLogger {
+        fn record(&self, envelope: &EventEnvelope) -> Result<(), JournalError> {
+            self.inner.record(envelope)?;
+            if let LogEvent::OperationStarted(payload) = &envelope.body {
+                let mut guard = self
+                    .waiter
+                    .lock()
+                    .expect("notifying logger waiter lock poisoned");
+                if let Some((expected, _)) = guard.as_ref() {
+                    if payload.operation_name == *expected {
+                        if let Some((_, tx)) = guard.take() {
+                            let _ = tx.send(envelope.timestamp);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// プール上の貸出中 SQLite 接続数が `expected_active` に到達するまで待機する。
+    /// `TransactionManager::execute_write` が `pool.acquire()` を通過し
+    /// `BEGIN IMMEDIATE` 待機へ入ったことを、固定 `sleep` に頼らず決定的に確認する。
+    async fn wait_for_active_connections(pool: &sqlx::SqlitePool, expected_active: usize) {
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let size: usize = pool.size() as usize;
+                let idle: usize = pool.num_idle();
+                if size.saturating_sub(idle) >= expected_active {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("target write task did not acquire its pooled SQLite connection in time");
+    }
+
+    /// 先行して `BEGIN IMMEDIATE` ロックを保持し、解放合図を受けて現在時刻で `updated_at` を進めるヘルパー。
+    fn spawn_lock_holder(
+        tx_manager: Arc<TransactionManager>,
+        clock: Arc<FixedJstClock>,
+        bottle_id: HoneyBottleId,
+        op_name: &'static str,
+    ) -> (
+        oneshot::Receiver<()>,
+        oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (locked_tx, locked_rx): (oneshot::Sender<()>, oneshot::Receiver<()>) =
+            oneshot::channel();
+        let (proceed_tx, proceed_rx): (oneshot::Sender<()>, oneshot::Receiver<()>) =
+            oneshot::channel();
+        let handle: tokio::task::JoinHandle<()> = tokio::spawn(async move {
+            tx_manager
+                .execute_write(
+                    op_name,
+                    LogContext::empty(),
+                    move |wtx: &mut WriteTransaction<'_>| {
+                        Box::pin(async move {
+                            let _ = locked_tx.send(());
+                            let _ = proceed_rx.await;
+                            let advanced: String = clock.now().to_rfc3339_millis();
+                            sqlx::query("UPDATE honey_bottles SET updated_at = ? WHERE id = ?")
+                                .bind(&advanced)
+                                .bind(bottle_id.as_i64())
+                                .execute(wtx.conn())
+                                .await
+                                .map_err(CoreError::from_sqlx)?;
+                            Ok(WriteAction::Commit(()))
+                        })
+                    },
+                )
+                .await
+                .expect("lock holder commit");
+        });
+        (locked_rx, proceed_tx, handle)
+    }
 
     let db: TestDb = TestDb::new().await;
     let clock: Arc<FixedJstClock> = default_test_clock();
-    let logger: Arc<InMemoryOperationLogger> = Arc::new(InMemoryOperationLogger::new());
+    let logger: Arc<NotifyingOperationLogger> = Arc::new(NotifyingOperationLogger::new());
     let journal: Arc<FaultJournalSink> = Arc::new(FaultJournalSink::new());
     let tx_manager: Arc<TransactionManager> = Arc::new(TransactionManager::new(
         db.pool.clone(),
         clock.clone(),
-        logger,
+        logger.clone(),
         journal,
     ));
 
@@ -342,35 +450,15 @@ async fn succeeds_when_lock_wait_reverses_initial_timestamp_order_for_archive_re
 
     // ケース 1: 先行ロックが t2 へ updated_at を進めている間に待機開始した Archive が成功すること。
     clock.advance_seconds(10); // t1
-    let (locked_tx, locked_rx) = oneshot::channel::<()>();
-    let (proceed_tx, proceed_rx) = oneshot::channel::<()>();
-    let tm_holder: Arc<TransactionManager> = Arc::clone(&tx_manager);
-    let clock_holder: Arc<FixedJstClock> = Arc::clone(&clock);
-    let holder_1 = tokio::spawn(async move {
-        tm_holder
-            .execute_write(
-                "TestHoldLock1",
-                LogContext::empty(),
-                move |wtx: &mut WriteTransaction<'_>| {
-                    Box::pin(async move {
-                        let _ = locked_tx.send(());
-                        let _ = proceed_rx.await;
-                        let t2: String = clock_holder.now().to_rfc3339_millis();
-                        sqlx::query("UPDATE honey_bottles SET updated_at = ? WHERE id = ?")
-                            .bind(&t2)
-                            .bind(bottle_id.as_i64())
-                            .execute(wtx.conn())
-                            .await
-                            .map_err(CoreError::from_sqlx)?;
-                        Ok(WriteAction::Commit(()))
-                    })
-                },
-            )
-            .await
-            .expect("holder 1 commit");
-    });
+    let (locked_rx1, proceed_tx1, holder_1) = spawn_lock_holder(
+        Arc::clone(&tx_manager),
+        Arc::clone(&clock),
+        bottle_id,
+        "TestHoldLock1",
+    );
+    locked_rx1.await.expect("holder 1 acquired BEGIN IMMEDIATE");
 
-    locked_rx.await.expect("holder 1 acquired BEGIN IMMEDIATE");
+    let started_rx1: oneshot::Receiver<JstDateTime> = logger.arm("ArchiveBottle");
     let tm_archive: Arc<TransactionManager> = Arc::clone(&tx_manager);
     let archive_task = tokio::spawn(async move {
         execute_archive_bottle(
@@ -381,11 +469,16 @@ async fn succeeds_when_lock_wait_reverses_initial_timestamp_order_for_archive_re
         )
         .await
     });
-    // Archive タスクが execute_write に入り BEGIN IMMEDIATE 待機に到達するまで譲る。
-    sleep(Duration::from_millis(50)).await;
+    let archive_started_at: JstDateTime = timeout(Duration::from_secs(5), started_rx1)
+        .await
+        .expect("archive operation did not start in time")
+        .expect("archive started signal");
+    wait_for_active_connections(&db.pool, 2).await;
+
     clock.advance_seconds(60); // t2 > t1
-    let t2 = clock.now();
-    let _ = proceed_tx.send(());
+    let t2: JstDateTime = clock.now();
+    assert!(archive_started_at < t2);
+    let _ = proceed_tx1.send(());
     holder_1.await.expect("join holder 1");
 
     let archived: BottleStateTransitionOutput = archive_task
@@ -397,35 +490,15 @@ async fn succeeds_when_lock_wait_reverses_initial_timestamp_order_for_archive_re
     assert!(archived.bottle.updated_at() >= t2);
 
     // ケース 2: 同様にロック待機中に時刻が進んだ Restore が成功すること。
-    let (locked_tx2, locked_rx2) = oneshot::channel::<()>();
-    let (proceed_tx2, proceed_rx2) = oneshot::channel::<()>();
-    let tm_holder2: Arc<TransactionManager> = Arc::clone(&tx_manager);
-    let clock_holder2: Arc<FixedJstClock> = Arc::clone(&clock);
-    let holder_2 = tokio::spawn(async move {
-        tm_holder2
-            .execute_write(
-                "TestHoldLock2",
-                LogContext::empty(),
-                move |wtx: &mut WriteTransaction<'_>| {
-                    Box::pin(async move {
-                        let _ = locked_tx2.send(());
-                        let _ = proceed_rx2.await;
-                        let t3: String = clock_holder2.now().to_rfc3339_millis();
-                        sqlx::query("UPDATE honey_bottles SET updated_at = ? WHERE id = ?")
-                            .bind(&t3)
-                            .bind(bottle_id.as_i64())
-                            .execute(wtx.conn())
-                            .await
-                            .map_err(CoreError::from_sqlx)?;
-                        Ok(WriteAction::Commit(()))
-                    })
-                },
-            )
-            .await
-            .expect("holder 2 commit");
-    });
-
+    let (locked_rx2, proceed_tx2, holder_2) = spawn_lock_holder(
+        Arc::clone(&tx_manager),
+        Arc::clone(&clock),
+        bottle_id,
+        "TestHoldLock2",
+    );
     locked_rx2.await.expect("holder 2 acquired BEGIN IMMEDIATE");
+
+    let started_rx2: oneshot::Receiver<JstDateTime> = logger.arm("RestoreBottle");
     let tm_restore: Arc<TransactionManager> = Arc::clone(&tx_manager);
     let restore_task = tokio::spawn(async move {
         execute_restore_bottle(
@@ -436,9 +509,15 @@ async fn succeeds_when_lock_wait_reverses_initial_timestamp_order_for_archive_re
         )
         .await
     });
-    sleep(Duration::from_millis(50)).await;
+    let restore_started_at: JstDateTime = timeout(Duration::from_secs(5), started_rx2)
+        .await
+        .expect("restore operation did not start in time")
+        .expect("restore started signal");
+    wait_for_active_connections(&db.pool, 2).await;
+
     clock.advance_seconds(60); // t3 > t2
-    let t3 = clock.now();
+    let t3: JstDateTime = clock.now();
+    assert!(restore_started_at < t3);
     let _ = proceed_tx2.send(());
     holder_2.await.expect("join holder 2");
 
@@ -451,35 +530,15 @@ async fn succeeds_when_lock_wait_reverses_initial_timestamp_order_for_archive_re
     assert!(restored.bottle.updated_at() >= t3);
 
     // ケース 3: 同様にロック待機中に時刻が進んだ UpdateBottleManagementNumber が成功すること。
-    let (locked_tx3, locked_rx3) = oneshot::channel::<()>();
-    let (proceed_tx3, proceed_rx3) = oneshot::channel::<()>();
-    let tm_holder3: Arc<TransactionManager> = Arc::clone(&tx_manager);
-    let clock_holder3: Arc<FixedJstClock> = Arc::clone(&clock);
-    let holder_3 = tokio::spawn(async move {
-        tm_holder3
-            .execute_write(
-                "TestHoldLock3",
-                LogContext::empty(),
-                move |wtx: &mut WriteTransaction<'_>| {
-                    Box::pin(async move {
-                        let _ = locked_tx3.send(());
-                        let _ = proceed_rx3.await;
-                        let t4: String = clock_holder3.now().to_rfc3339_millis();
-                        sqlx::query("UPDATE honey_bottles SET updated_at = ? WHERE id = ?")
-                            .bind(&t4)
-                            .bind(bottle_id.as_i64())
-                            .execute(wtx.conn())
-                            .await
-                            .map_err(CoreError::from_sqlx)?;
-                        Ok(WriteAction::Commit(()))
-                    })
-                },
-            )
-            .await
-            .expect("holder 3 commit");
-    });
-
+    let (locked_rx3, proceed_tx3, holder_3) = spawn_lock_holder(
+        Arc::clone(&tx_manager),
+        Arc::clone(&clock),
+        bottle_id,
+        "TestHoldLock3",
+    );
     locked_rx3.await.expect("holder 3 acquired BEGIN IMMEDIATE");
+
+    let started_rx3: oneshot::Receiver<JstDateTime> = logger.arm("UpdateBottleManagementNumber");
     let tm_mgmt: Arc<TransactionManager> = Arc::clone(&tx_manager);
     let mgmt_task = tokio::spawn(async move {
         execute_update_bottle_management_number(
@@ -493,9 +552,15 @@ async fn succeeds_when_lock_wait_reverses_initial_timestamp_order_for_archive_re
         )
         .await
     });
-    sleep(Duration::from_millis(50)).await;
+    let mgmt_started_at: JstDateTime = timeout(Duration::from_secs(5), started_rx3)
+        .await
+        .expect("management number operation did not start in time")
+        .expect("mgmt started signal");
+    wait_for_active_connections(&db.pool, 2).await;
+
     clock.advance_seconds(60); // t4 > t3
-    let t4 = clock.now();
+    let t4: JstDateTime = clock.now();
+    assert!(mgmt_started_at < t4);
     let _ = proceed_tx3.send(());
     holder_3.await.expect("join holder 3");
 
