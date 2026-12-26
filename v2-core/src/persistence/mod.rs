@@ -8,8 +8,11 @@ pub mod repository;
 pub mod sqlite_config;
 pub mod transaction;
 
-pub use dao::PersistedUser;
-pub use repository::UserRepository;
+pub use dao::{PersistedBeekeeperSummary, PersistedHoneyBottleRow, PersistedIdempotencyKey, PersistedUser};
+pub use repository::{
+    HoneyBottleRepository, IdempotencyRepository, ProductRepository, SequenceRepository,
+    UserRepository, VariantRepository,
+};
 
 pub use sqlite_config::{
     apply_v2_migrations, build_connect_options, connect_and_migrate, connect_pool,

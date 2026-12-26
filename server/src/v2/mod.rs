@@ -9,6 +9,7 @@ pub mod controllers;
 pub mod error;
 pub mod extractors;
 pub mod middleware;
+pub mod request_adapters;
 pub mod routes;
 pub mod state;
 

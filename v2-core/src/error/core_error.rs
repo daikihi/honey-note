@@ -4,6 +4,8 @@
 //! - 各種細粒度エラーを単一 enum へ統合し、`ErrorCode` への一意な対応付けを提供する。
 //! - `sqlx::Error` を SQLite の元数値コード（基本・拡張）を欠落させず適切に分類する。
 
+use crate::error::authorization_error::AuthorizationError;
+use crate::error::conflict_error::ConflictError;
 use crate::error::dao_conversion::DaoConversionError;
 use crate::error::data_integrity::DataIntegrityError;
 use crate::error::db_error::{
@@ -13,6 +15,7 @@ use crate::error::db_error::{
 use crate::error::domain_validation::DomainValidationError;
 use crate::error::error_code::ErrorCode;
 use crate::error::journal_error::JournalError;
+use crate::error::not_found_error::NotFoundError;
 use crate::error::transaction_error::TransactionError;
 use sqlx::error::ErrorKind;
 use thiserror::Error;
@@ -20,6 +23,15 @@ use thiserror::Error;
 /// `v2-core` 全体で返却する統合エラー型。
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum CoreError {
+    #[error(transparent)]
+    Authorization(#[from] AuthorizationError),
+
+    #[error(transparent)]
+    NotFound(#[from] NotFoundError),
+
+    #[error(transparent)]
+    Conflict(#[from] ConflictError),
+
     #[error(transparent)]
     DomainValidation(#[from] DomainValidationError),
 
@@ -49,6 +61,9 @@ impl CoreError {
     /// このエラーに対応する安定エラーコード（`ErrorCode`）を返す。
     pub const fn error_code(&self) -> ErrorCode {
         match self {
+            Self::Authorization(_) => ErrorCode::AuthorizationError,
+            Self::NotFound(_) => ErrorCode::NotFoundError,
+            Self::Conflict(_) => ErrorCode::ConflictError,
             Self::DomainValidation(_) => ErrorCode::DomainValidationError,
             Self::DaoConversion(_) => ErrorCode::DaoConversionError,
             Self::DbConstraint(_) => ErrorCode::DbConstraintError,
@@ -136,15 +151,28 @@ impl CoreError {
 mod tests {
     use super::CoreError;
     use crate::error::{
-        DaoConversionError, DataIntegrityError, DbConstraintError, DbConstraintKind,
-        DbOperationError, DbReadError, DbReadErrorKind, DomainValidationError, ErrorCode,
-        JournalError, JournalErrorKind, TransactionError,
+        AuthorizationError, ConflictError, DaoConversionError, DataIntegrityError,
+        DbConstraintError, DbConstraintKind, DbOperationError, DbReadError, DbReadErrorKind,
+        DomainValidationError, ErrorCode, JournalError, JournalErrorKind, NotFoundError,
+        TransactionError,
     };
 
     /// CoreError の各バリアントが一意に対応する ErrorCode へ分類されること
     #[test]
     fn maps_each_core_error_variant_to_distinct_error_code() {
-        let cases: [(CoreError, ErrorCode); 8] = [
+        let cases: [(CoreError, ErrorCode); 11] = [
+            (
+                CoreError::Authorization(AuthorizationError::ownership_mismatch("honey_bottle")),
+                ErrorCode::AuthorizationError,
+            ),
+            (
+                CoreError::NotFound(NotFoundError::new("honey_bottle", "not found")),
+                ErrorCode::NotFoundError,
+            ),
+            (
+                CoreError::Conflict(ConflictError::new("IDEMPOTENCY_CONFLICT", "conflict")),
+                ErrorCode::ConflictError,
+            ),
             (
                 CoreError::DomainValidation(DomainValidationError::new("f", "C", "m")),
                 ErrorCode::DomainValidationError,

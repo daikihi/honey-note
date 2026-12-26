@@ -31,6 +31,19 @@ impl RequestId {
         Ok(Self(raw))
     }
 
+    /// 外部入力文字列を厳格な RFC4122 UUID v4 としてパースする。
+    pub fn parse_str(raw: &str) -> Result<Self, DomainValidationError> {
+        let trimmed: &str = raw.trim();
+        let parsed: Uuid = Uuid::parse_str(trimmed).map_err(|_| {
+            DomainValidationError::new(
+                "request_id",
+                "INVALID_UUID_V4",
+                "request_id must be a valid RFC4122 UUID v4",
+            )
+        })?;
+        Self::from_uuid(parsed)
+    }
+
     /// DB カラム文字列から厳格に復元する（小文字ハイフン区切り UUID v4 以外は `DataIntegrityError`）。
     pub fn from_db_str(
         raw: &str,

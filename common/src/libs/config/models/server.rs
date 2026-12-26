@@ -23,6 +23,9 @@ pub struct V2ServerConfig {
     /// v2 運用ログ（`application.jsonl`）の出力ファイルパス。
     #[serde(deserialize_with = "deserialize_non_empty_string")]
     pub operation_log_path: String,
+    /// v2 耐久リカバリジャーナル（`recovery-NNNNNN.open` / `.jsonl`）の出力ディレクトリパス。
+    #[serde(deserialize_with = "deserialize_non_empty_string")]
+    pub journal_dir: String,
     /// 追加で許可するオリジン一覧（既定は空。`PublicScheme + Host` の同一オリジンは常に許可）。
     #[serde(default, deserialize_with = "deserialize_allowed_origins")]
     pub allowed_origins: Vec<String>,
@@ -290,20 +293,21 @@ mod tests {
         }
     }
 
-    /// 任意の [v2] セクションが正しく読み込まれ、空パスや必須欠落・未知キーを拒否すること
+    /// 任意の [v2] セクションが正しく読み込まれ、空パス・journal_dir 欠落・未知キー・不正オリジンを拒否すること
     #[test]
     fn parses_optional_v2_section_and_rejects_invalid_values() {
         let minimal: Server = config_with_rate_limit(
-            "[v2]\ndatabase_path = \"resources/db_v2/honey_note_v2.db\"\noperation_log_path = \"logs/v2/application.jsonl\"",
+            "[v2]\ndatabase_path = \"resources/db_v2/honey_note_v2.db\"\noperation_log_path = \"logs/v2/application.jsonl\"\njournal_dir = \"logs/v2/journal\"",
         )
         .expect("valid v2 section");
         let v2: super::V2ServerConfig = minimal.v2.expect("v2 config present");
         assert_eq!(v2.database_path, "resources/db_v2/honey_note_v2.db");
         assert_eq!(v2.operation_log_path, "logs/v2/application.jsonl");
+        assert_eq!(v2.journal_dir, "logs/v2/journal");
         assert!(v2.allowed_origins.is_empty());
 
         let with_origins: Server = config_with_rate_limit(
-            "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"a.jsonl\"\nallowed_origins = [\"http://127.0.0.1:3000\"]",
+            "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"a.jsonl\"\njournal_dir = \"journal\"\nallowed_origins = [\"http://127.0.0.1:3000\"]",
         )
         .expect("valid v2 with origins");
         assert_eq!(
@@ -313,21 +317,23 @@ mod tests {
 
         for invalid in [
             "[v2]\ndatabase_path = \"a.db\"",
-            "[v2]\ndatabase_path = \"  \"\noperation_log_path = \"a.jsonl\"",
-            "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"\"\n",
-            "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"a.jsonl\"\nunknown = 1",
-            "[v2]\ndatabase_path = \"sqlite://a.db\"\noperation_log_path = \"a.jsonl\"",
-            "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"a.jsonl\"\nallowed_origins = [\"*\"]",
-            "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"a.jsonl\"\nallowed_origins = [\"null\"]",
-            "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"a.jsonl\"\nallowed_origins = [\"http://127.0.0.1:3000/\"]",
-            "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"a.jsonl\"\nallowed_origins = [\"http://user@127.0.0.1:3000\"]",
-            "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"a.jsonl\"\nallowed_origins = [\"ftp://example.com\"]",
-            "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"a.jsonl\"\nallowed_origins = [\"http://example.com/path\"]",
-            "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"a.jsonl\"\nallowed_origins = [\"https://ui.example:65536\"]",
-            "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"a.jsonl\"\nallowed_origins = [\"https://ui.example:abc\"]",
-            "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"a.jsonl\"\nallowed_origins = [\"https://ui.example:0\"]",
-            "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"a.jsonl\"\nallowed_origins = [\"https://ui.example:\"]",
-            "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"a.jsonl\"\nallowed_origins = [\"https://:443\"]",
+            "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"a.jsonl\"",
+            "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"a.jsonl\"\njournal_dir = \"  \"",
+            "[v2]\ndatabase_path = \"  \"\noperation_log_path = \"a.jsonl\"\njournal_dir = \"journal\"",
+            "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"\"\njournal_dir = \"journal\"",
+            "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"a.jsonl\"\njournal_dir = \"journal\"\nunknown = 1",
+            "[v2]\ndatabase_path = \"sqlite://a.db\"\noperation_log_path = \"a.jsonl\"\njournal_dir = \"journal\"",
+            "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"a.jsonl\"\njournal_dir = \"journal\"\nallowed_origins = [\"*\"]",
+            "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"a.jsonl\"\njournal_dir = \"journal\"\nallowed_origins = [\"null\"]",
+            "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"a.jsonl\"\njournal_dir = \"journal\"\nallowed_origins = [\"http://127.0.0.1:3000/\"]",
+            "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"a.jsonl\"\njournal_dir = \"journal\"\nallowed_origins = [\"http://user@127.0.0.1:3000\"]",
+            "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"a.jsonl\"\njournal_dir = \"journal\"\nallowed_origins = [\"ftp://example.com\"]",
+            "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"a.jsonl\"\njournal_dir = \"journal\"\nallowed_origins = [\"http://example.com/path\"]",
+            "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"a.jsonl\"\njournal_dir = \"journal\"\nallowed_origins = [\"https://ui.example:65536\"]",
+            "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"a.jsonl\"\njournal_dir = \"journal\"\nallowed_origins = [\"https://ui.example:abc\"]",
+            "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"a.jsonl\"\njournal_dir = \"journal\"\nallowed_origins = [\"https://ui.example:0\"]",
+            "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"a.jsonl\"\njournal_dir = \"journal\"\nallowed_origins = [\"https://ui.example:\"]",
+            "[v2]\ndatabase_path = \"a.db\"\noperation_log_path = \"a.jsonl\"\njournal_dir = \"journal\"\nallowed_origins = [\"https://:443\"]",
         ] {
             assert!(
                 config_with_rate_limit(invalid).is_err(),

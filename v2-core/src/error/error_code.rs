@@ -16,6 +16,10 @@ pub enum ErrorCode {
     AuthenticationError,
     #[serde(rename = "AUTHORIZATION_ERROR")]
     AuthorizationError,
+    #[serde(rename = "NOT_FOUND_ERROR")]
+    NotFoundError,
+    #[serde(rename = "CONFLICT_ERROR")]
+    ConflictError,
     #[serde(rename = "DOMAIN_VALIDATION_ERROR")]
     DomainValidationError,
     #[serde(rename = "DAO_CONVERSION_ERROR")]
@@ -41,6 +45,8 @@ impl ErrorCode {
             Self::DtoValidationError => "DTO_VALIDATION_ERROR",
             Self::AuthenticationError => "AUTHENTICATION_ERROR",
             Self::AuthorizationError => "AUTHORIZATION_ERROR",
+            Self::NotFoundError => "NOT_FOUND_ERROR",
+            Self::ConflictError => "CONFLICT_ERROR",
             Self::DomainValidationError => "DOMAIN_VALIDATION_ERROR",
             Self::DaoConversionError => "DAO_CONVERSION_ERROR",
             Self::DbConstraintError => "DB_CONSTRAINT_ERROR",
@@ -67,10 +73,12 @@ mod tests {
     /// 全 ErrorCode バリアントが重複のない安定文字列コードと JSON 表現を持つこと
     #[test]
     fn all_error_codes_have_unique_stable_strings() {
-        let all: [ErrorCode; 11] = [
+        let all: [ErrorCode; 13] = [
             ErrorCode::DtoValidationError,
             ErrorCode::AuthenticationError,
             ErrorCode::AuthorizationError,
+            ErrorCode::NotFoundError,
+            ErrorCode::ConflictError,
             ErrorCode::DomainValidationError,
             ErrorCode::DaoConversionError,
             ErrorCode::DbConstraintError,
